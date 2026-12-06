@@ -1,4 +1,9 @@
-import 'package:postgres/postgres.dart';
+import 'package:flutter/foundation.dart';
+
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
 import 'database.dart';
 
 class Message {
@@ -13,43 +18,52 @@ class Message {
 
   final int id;
   final String userId;
-  final String sender;   // 'user' or 'admin'
+  final String sender;
   final String body;
   bool read;
   final DateTime createdAt;
 
   bool get isAdmin => sender == 'admin';
-  bool get isUser  => sender == 'user';
+  bool get isUser => sender == 'user';
 }
 
 class MessagesService {
   MessagesService._();
+
   static final MessagesService instance = MessagesService._();
 
-  Future<Connection?> _conn() => Database.instance.open();
+  static const String _baseUrl =
+      'https://report2026.onrender.com/admin-dashboard/api/messages';
 
   Future<List<Message>> loadThread(String userId) async {
-    final conn = await _conn();
-    if (conn == null) return [];
     try {
-      final rows = await conn.execute(
-        Sql.named('''
-          SELECT id, user_id, sender, body, read, created_at
-          FROM messages
-          WHERE user_id = @uid
-          ORDER BY created_at ASC
-        '''),
-        parameters: {'uid': userId},
-      );
-      return rows.map((r) => Message(
-        id: (r[0] as num).toInt(),
-        userId: r[1] as String,
-        sender: r[2] as String,
-        body: r[3] as String,
-        read: (r[4] ?? false) as bool,
-        createdAt: r[5] as DateTime,
-      )).toList();
-    } catch (_) {
+      final headers = await Database.instance.authenticatedHeaders();
+
+      final response = await http
+          .get(Uri.parse('$_baseUrl/$userId/'), headers: headers)
+          .timeout(const Duration(seconds: 20));
+
+      if (response.statusCode != 200) {
+        return [];
+      }
+
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final messages = data['messages'] as List? ?? [];
+
+      return messages.map((item) {
+        final message = item as Map<String, dynamic>;
+
+        return Message(
+          id: (message['id'] as num).toInt(),
+          userId: message['user_id'].toString(),
+          sender: message['sender'].toString(),
+          body: message['body'].toString(),
+          read: message['read'] == true,
+          createdAt: DateTime.parse(message['created_at'].toString()),
+        );
+      }).toList();
+    } catch (e) {
+      debugPrint('Load messages error: $e');
       return [];
     }
   }
@@ -57,60 +71,43 @@ class MessagesService {
   Future<bool> sendMessage({
     required String userId,
     required String body,
-    required String sender, // 'user' or 'admin'
+    required String sender,
   }) async {
-    final conn = await _conn();
-    if (conn == null) return false;
     try {
-      await conn.execute(
-        Sql.named('''
-          INSERT INTO messages (user_id, sender, body, read, created_at)
-          VALUES (@uid, @sender, @body, FALSE, NOW())
-        '''),
-        parameters: {
-          'uid': userId,
-          'sender': sender,
-          'body': body,
-        },
-      );
-      return true;
-    } catch (_) {
+      final headers = await Database.instance.authenticatedHeaders();
+
+      final response = await http
+          .post(
+            Uri.parse('$_baseUrl/$userId/'),
+            headers: headers,
+            body: jsonEncode({'body': body.trim()}),
+          )
+          .timeout(const Duration(seconds: 20));
+
+      return response.statusCode == 201;
+    } catch (e) {
+      debugPrint('Send message error: $e');
       return false;
     }
   }
 
-  /// Mark all messages of a given direction as read for this user.
   Future<void> markRead({
     required String userId,
-    required String fromSender, // who wrote the messages we want to mark read
+    required String fromSender,
   }) async {
-    final conn = await _conn();
-    if (conn == null) return;
-    try {
-      await conn.execute(
-        Sql.named('''
-          UPDATE messages
-          SET read = TRUE
-          WHERE user_id = @uid AND sender = @sender AND read = FALSE
-        '''),
-        parameters: {'uid': userId, 'sender': fromSender},
-      );
-    } catch (_) {}
+    // The backend marks incoming messages as read when the thread is loaded.
+    await loadThread(userId);
   }
 
   Future<int> unreadFromAdmin(String userId) async {
-    final conn = await _conn();
-    if (conn == null) return 0;
     try {
-      final rows = await conn.execute(
-        Sql.named('''
-          SELECT COUNT(*) FROM messages
-          WHERE user_id = @uid AND sender = 'admin' AND read = FALSE
-        '''),
-        parameters: {'uid': userId},
-      );
-      return (rows.first[0] as num?)?.toInt() ?? 0;
-    } catch (_) {
+      final messages = await loadThread(userId);
+
+      return messages
+          .where((message) => message.sender == 'admin' && !message.read)
+          .length;
+    } catch (e) {
+      debugPrint('Unread messages error: $e');
       return 0;
     }
   }

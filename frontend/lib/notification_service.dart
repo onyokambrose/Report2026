@@ -1,6 +1,8 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+
+import 'database.dart';
 
 class NotificationComment {
   NotificationComment({
@@ -11,7 +13,7 @@ class NotificationComment {
   });
 
   final int id;
-  final String sender; // 'user' or 'admin'
+  final String sender;
   final String body;
   final DateTime createdAt;
 
@@ -21,28 +23,40 @@ class NotificationComment {
 
 class NotificationService {
   NotificationService._();
+
   static final NotificationService instance = NotificationService._();
 
   static const String _base =
-      'http://localhost:8000/admin-dashboard/api/notifications';
+      '${Database.baseUrl}/admin-dashboard/api/notifications';
 
   Future<List<NotificationComment>> fetchComments(String notificationId) async {
     try {
-      final resp = await http
-          .get(Uri.parse('$_base/$notificationId/comments/'))
-          .timeout(const Duration(seconds: 5));
-      if (resp.statusCode == 200) {
-        final map = jsonDecode(resp.body) as Map<String, dynamic>;
-        final list = (map['comments'] as List? ?? []);
-        return list.map((e) => NotificationComment(
-              id: (e['id'] as num).toInt(),
-              sender: e['sender'].toString(),
-              body: e['body'].toString(),
-              createdAt: DateTime.parse(e['created_at']),
-            )).toList();
+      final headers = await Database.instance.authenticatedHeaders();
+
+      final response = await http
+          .get(Uri.parse('$_base/$notificationId/comments/'), headers: headers)
+          .timeout(const Duration(seconds: 20));
+
+      if (response.statusCode != 200) {
+        return [];
       }
-    } catch (_) {}
-    return [];
+
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final comments = data['comments'] as List? ?? [];
+
+      return comments.map((item) {
+        final comment = Map<String, dynamic>.from(item);
+
+        return NotificationComment(
+          id: (comment['id'] as num).toInt(),
+          sender: comment['sender'].toString(),
+          body: comment['body'].toString(),
+          createdAt: DateTime.parse(comment['created_at'].toString()),
+        );
+      }).toList();
+    } catch (_) {
+      return [];
+    }
   }
 
   Future<bool> postComment({
@@ -51,14 +65,17 @@ class NotificationService {
     required String body,
   }) async {
     try {
-      final resp = await http
+      final headers = await Database.instance.authenticatedHeaders();
+
+      final response = await http
           .post(
             Uri.parse('$_base/$notificationId/comments/post/'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'user_id': userId, 'body': body}),
+            headers: headers,
+            body: jsonEncode({'user_id': userId, 'body': body.trim()}),
           )
-          .timeout(const Duration(seconds: 5));
-      return resp.statusCode == 200;
+          .timeout(const Duration(seconds: 20));
+
+      return response.statusCode == 200 || response.statusCode == 201;
     } catch (_) {
       return false;
     }

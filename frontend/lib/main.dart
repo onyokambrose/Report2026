@@ -1,16 +1,17 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'database.dart';
+
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import 'messages_screen.dart';
 import 'notification_detail_screen.dart';
-import 'package:postgres/postgres.dart';
-import 'database.dart';
 import 'emergency_trigger.dart';
 
 void main() {
@@ -38,9 +39,9 @@ class _ReportLinkRootState extends State<ReportLinkRoot> {
       EmergencyTrigger.instance.start(
         contextProvider: () {
           final ctx = _navKey.currentContext;
-           if (ctx != null) {
-             return ctx;
-           }
+          if (ctx != null) {
+            return ctx;
+          }
           return context;
         },
         getNumber: () => _appState.settings.emergencyNumber,
@@ -75,9 +76,9 @@ class _ReportLinkRootState extends State<ReportLinkRoot> {
   }
 
   Widget _buildHome() {
-     if (!_appState.initialized) {
-       return const SplashScreen();
-     }
+    if (!_appState.initialized) {
+      return const SplashScreen();
+    }
     if (!_appState.onboardingSeen) {
       return OnboardingScreen(onContinue: _appState.completeOnboarding);
     }
@@ -130,14 +131,16 @@ class AppState extends ChangeNotifier {
   String? _sessionUserId;
   String? _adminKeyHash;
 
-  UserAccount? get currentUser =>
-      _users.where((u) => u.id == _sessionUserId).cast<UserAccount?>().firstOrNull;
+  UserAccount? get currentUser => _users
+      .where((u) => u.id == _sessionUserId)
+      .cast<UserAccount?>()
+      .firstOrNull;
 
   List<IncidentReport> get myReports {
     final user = currentUser;
-     if (user == null) {
-       return [];
-     }
+    if (user == null) {
+      return [];
+    }
     if (user.isAdmin) {
       final copy = [..._reports];
       copy.sort((a, b) => b.createdAt.compareTo(a.createdAt));
@@ -150,170 +153,99 @@ class AppState extends ChangeNotifier {
 
   List<AppNotificationItem> get myNotifications {
     final user = currentUser;
-     if (user == null) {
-       return [];
-     }
+    if (user == null) {
+      return [];
+    }
     final visible = user.isAdmin
         ? _notifications
         : _notifications.where((n) => n.userId == user.id).toList();
-    final sorted = [...visible]..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    final sorted = [...visible]
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return sorted;
   }
 
-  int get unreadNotificationCount => myNotifications.where((n) => !n.read).length;
+  int get unreadNotificationCount =>
+      myNotifications.where((n) => !n.read).length;
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
+
     onboardingSeen = prefs.getBool('onboarding_seen') ?? false;
     settings.darkMode = prefs.getBool('settings_dark_mode') ?? false;
-    settings.notificationsEnabled = prefs.getBool('settings_notifications') ?? true;
+    settings.notificationsEnabled =
+        prefs.getBool('settings_notifications') ?? true;
     settings.language = prefs.getString('settings_language') ?? 'English';
 
     _sessionUserId = prefs.getString('session_user_id');
     _adminKeyHash = prefs.getString('admin_key_hash');
-
-    final conn = await Database.instance.open();
-    if (conn != null) {
-      try {
-        await _loadFromPostgres(conn);
-
-        // Fetch emergency number from the DB
-        try {
-          final emRows = await conn.execute(
-            Sql.named('SELECT emergency_number FROM system_settings WHERE id = 1'),
-          );
-          if (emRows.isNotEmpty) {
-            final v = emRows.first[0];
-            if (v is String && v.isNotEmpty) settings.emergencyNumber = v;
-          }
-        } catch (_) {}
-        initialized = true;
-        notifyListeners();
-        return;
-      } catch (_) {}
-    }
-
     _reportSequence = prefs.getInt('report_sequence') ?? 0;
+
     final usersRaw = prefs.getString('users_json') ?? '[]';
     final reportsRaw = prefs.getString('reports_json') ?? '[]';
     final notificationsRaw = prefs.getString('notifications_json') ?? '[]';
 
     _users
       ..clear()
-      ..addAll((jsonDecode(usersRaw) as List)
-          .map((e) => UserAccount.fromMap(Map<String, dynamic>.from(e))));
+      ..addAll(
+        (jsonDecode(usersRaw) as List).map(
+          (e) => UserAccount.fromMap(Map<String, dynamic>.from(e)),
+        ),
+      );
+
     _reports
       ..clear()
-      ..addAll((jsonDecode(reportsRaw) as List)
-          .map((e) => IncidentReport.fromMap(Map<String, dynamic>.from(e))));
+      ..addAll(
+        (jsonDecode(reportsRaw) as List).map(
+          (e) => IncidentReport.fromMap(Map<String, dynamic>.from(e)),
+        ),
+      );
+
     _notifications
       ..clear()
-      ..addAll((jsonDecode(notificationsRaw) as List)
-          .map((e) => AppNotificationItem.fromMap(Map<String, dynamic>.from(e))));
+      ..addAll(
+        (jsonDecode(notificationsRaw) as List).map(
+          (e) => AppNotificationItem.fromMap(Map<String, dynamic>.from(e)),
+        ),
+      );
 
-    if (_sessionUserId != null && !_users.any((u) => u.id == _sessionUserId)) {
+    final token = await Database.instance.getToken();
+    final savedApiUser = await Database.instance.getSavedUser();
+
+    if (token != null && token.isNotEmpty && savedApiUser != null) {
+      final user = _userFromApi(savedApiUser);
+      _users.removeWhere((u) => u.id == user.id);
+      _users.add(user);
+      _sessionUserId = user.id;
+
+      try {
+        await _refreshReports();
+      } catch (e) {
+        debugPrint('Could not refresh reports from server: $e');
+      }
+    } else {
       _sessionUserId = null;
       await prefs.remove('session_user_id');
     }
 
     initialized = true;
+    await _persistAll();
     notifyListeners();
-  }
-
-  Future<void> _loadFromPostgres(Connection conn) async {
-    final userRows = await conn.execute('SELECT * FROM users');
-    _users.clear();
-    for (final row in userRows) {
-      _users.add(UserAccount(
-        id: row[0] as String,
-        fullName: row[1] as String,
-        phone: row[2] as String,
-        email: row[3] as String,
-        passwordSalt: row[4] as String,
-        passwordHash: row[5] as String,
-        location: (row[6] ?? '') as String,
-        profileInfo: (row[7] ?? '') as String,
-        createdAt: row[8] as DateTime,
-        isAdmin: (row[9] ?? false) as bool,
-        profileImagePath: row[10] as String?,
-      ));
-    }
-
-    final reportRows = await conn.execute('SELECT * FROM reports');
-    _reports.clear();
-    for (final row in reportRows) {
-      final reportId = row[0] as String;
-      final timelineRows = await conn.execute(
-        Sql.named(
-            'SELECT status, description, timestamp FROM report_updates WHERE report_id = @rid ORDER BY timestamp ASC'),
-        parameters: {'rid': reportId},
-      );
-      final timeline = timelineRows
-          .map((t) => ReportUpdate(
-                status: t[0] as String,
-                description: t[1] as String,
-                timestamp: t[2] as DateTime,
-              ))
-          .toList();
-
-      _reports.add(IncidentReport(
-        id: reportId,
-        userId: row[1] as String,
-        reportType: row[2] as String,
-        category: row[3] as String,
-        subcategory: row[4] as String,
-        title: row[5] as String,
-        description: row[6] as String,
-        priority: row[7] as String,
-        contact: (row[8] ?? '') as String,
-        latitude: row[9] as double?,
-        longitude: row[10] as double?,
-        locationDescription: (row[11] ?? '') as String,
-        manualLocation: ManualLocation(
-          area: (row[12] ?? '') as String,
-          town: (row[13] ?? '') as String,
-          parish: (row[14] ?? '') as String,
-          district: (row[15] ?? '') as String,
-          landmark: (row[16] ?? '') as String,
-          directions: (row[17] ?? '') as String,
-        ),
-        attachmentPaths: ((row[18] as List?) ?? []).cast<String>(),
-        status: row[19] as String,
-        dynamicFields: Map<String, String>.from((row[20] as Map?) ?? const {}),
-        timeline: timeline,
-        createdAt: row[21] as DateTime,
-        updatedAt: row[22] as DateTime,
-      ));
-    }
-
-    final notifRows = await conn.execute('SELECT * FROM notifications');
-    _notifications.clear();
-    for (final row in notifRows) {
-      _notifications.add(AppNotificationItem(
-        id: row[0] as String,
-        userId: row[1] as String,
-        title: row[2] as String,
-        message: row[3] as String,
-        type: row[4] as String,
-        reportId: row[5] as String?,
-        read: (row[6] ?? false) as bool,
-        createdAt: row[7] as DateTime,
-      ));
-    }
-
-    final seqRows = await conn.execute(
-        "SELECT COALESCE(MAX(CAST(SPLIT_PART(id, '-', 3) AS INT)), 0) FROM reports");
-    _reportSequence = (seqRows.first[0] as int?) ?? 0;
   }
 
   Future<void> _persistAll() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('users_json',
-        jsonEncode(_users.map((u) => u.toMap()).toList()));
-    await prefs.setString('reports_json',
-        jsonEncode(_reports.map((r) => r.toMap()).toList()));
-    await prefs.setString('notifications_json',
-        jsonEncode(_notifications.map((n) => n.toMap()).toList()));
+    await prefs.setString(
+      'users_json',
+      jsonEncode(_users.map((u) => u.toMap()).toList()),
+    );
+    await prefs.setString(
+      'reports_json',
+      jsonEncode(_reports.map((r) => r.toMap()).toList()),
+    );
+    await prefs.setString(
+      'notifications_json',
+      jsonEncode(_notifications.map((n) => n.toMap()).toList()),
+    );
     await prefs.setInt('report_sequence', _reportSequence);
     if (_sessionUserId == null) {
       await prefs.remove('session_user_id');
@@ -326,151 +258,11 @@ class AppState extends ChangeNotifier {
       await prefs.setString('admin_key_hash', _adminKeyHash!);
     }
     await prefs.setBool('settings_dark_mode', settings.darkMode);
-    await prefs.setBool('settings_notifications', settings.notificationsEnabled);
+    await prefs.setBool(
+      'settings_notifications',
+      settings.notificationsEnabled,
+    );
     await prefs.setString('settings_language', settings.language);
-
-    final conn = await Database.instance.open();
-    if (conn == null) return;
-    try {
-      await _writeAllToPostgres(conn);
-    } catch (_) {}
-  }
-
-  Future<void> _writeAllToPostgres(Connection conn) async {
-    for (final u in _users) {
-      await conn.execute(
-        Sql.named('''
-          INSERT INTO users
-            (id, full_name, phone, email, password_salt, password_hash,
-             location, profile_info, created_at, is_admin, profile_image_path)
-          VALUES (@id, @fn, @ph, @em, @salt, @hash, @loc, @info, @ca, @adm, @img)
-          ON CONFLICT (id) DO UPDATE SET
-            full_name = EXCLUDED.full_name,
-            phone = EXCLUDED.phone,
-            email = EXCLUDED.email,
-            password_salt = EXCLUDED.password_salt,
-            password_hash = EXCLUDED.password_hash,
-            location = EXCLUDED.location,
-            profile_info = EXCLUDED.profile_info,
-            is_admin = EXCLUDED.is_admin,
-            profile_image_path = EXCLUDED.profile_image_path
-        '''),
-        parameters: {
-          'id': u.id,
-          'fn': u.fullName,
-          'ph': u.phone,
-          'em': u.email,
-          'salt': u.passwordSalt,
-          'hash': u.passwordHash,
-          'loc': u.location,
-          'info': u.profileInfo,
-          'ca': u.createdAt,
-          'adm': u.isAdmin,
-          'img': u.profileImagePath,
-        },
-      );
-    }
-
-    for (final r in _reports) {
-      await conn.execute(
-        Sql.named('''
-          INSERT INTO reports
-            (id, user_id, report_type, category, subcategory, title, description,
-             priority, contact, latitude, longitude, location_description,
-             manual_area, manual_town, manual_parish, manual_district,
-             manual_landmark, manual_directions, attachment_paths, status,
-             dynamic_fields, created_at, updated_at)
-          VALUES (@id, @uid, @rt, @cat, @sub, @title, @desc,
-             @pri, @con, @lat, @lng, @ld,
-             @ma, @mt, @mp, @md,
-             @ml, @mdir, @ap, @st,
-             @df, @ca, @ua)
-          ON CONFLICT (id) DO UPDATE SET
-            status = EXCLUDED.status,
-            updated_at = EXCLUDED.updated_at,
-            title = EXCLUDED.title,
-            description = EXCLUDED.description,
-            priority = EXCLUDED.priority,
-            contact = EXCLUDED.contact,
-            latitude = EXCLUDED.latitude,
-            longitude = EXCLUDED.longitude,
-            location_description = EXCLUDED.location_description,
-            manual_area = EXCLUDED.manual_area,
-            manual_town = EXCLUDED.manual_town,
-            manual_parish = EXCLUDED.manual_parish,
-            manual_district = EXCLUDED.manual_district,
-            manual_landmark = EXCLUDED.manual_landmark,
-            manual_directions = EXCLUDED.manual_directions,
-            attachment_paths = EXCLUDED.attachment_paths,
-            dynamic_fields = EXCLUDED.dynamic_fields
-        '''),
-        parameters: {
-          'id': r.id,
-          'uid': r.userId,
-          'rt': r.reportType,
-          'cat': r.category,
-          'sub': r.subcategory,
-          'title': r.title,
-          'desc': r.description,
-          'pri': r.priority,
-          'con': r.contact,
-          'lat': r.latitude,
-          'lng': r.longitude,
-          'ld': r.locationDescription,
-          'ma': r.manualLocation.area,
-          'mt': r.manualLocation.town,
-          'mp': r.manualLocation.parish,
-          'md': r.manualLocation.district,
-          'ml': r.manualLocation.landmark,
-          'mdir': r.manualLocation.directions,
-          'ap': r.attachmentPaths,
-          'st': r.status,
-          'df': r.dynamicFields,
-          'ca': r.createdAt,
-          'ua': r.updatedAt,
-        },
-      );
-
-      await conn.execute(
-        Sql.named('DELETE FROM report_updates WHERE report_id = @rid'),
-        parameters: {'rid': r.id},
-      );
-      for (final t in r.timeline) {
-        await conn.execute(
-          Sql.named('''
-            INSERT INTO report_updates (report_id, status, description, timestamp)
-            VALUES (@rid, @st, @desc, @ts)
-          '''),
-          parameters: {
-            'rid': r.id,
-            'st': t.status,
-            'desc': t.description,
-            'ts': t.timestamp,
-          },
-        );
-      }
-    }
-
-    for (final n in _notifications) {
-      await conn.execute(
-        Sql.named('''
-          INSERT INTO notifications
-            (id, user_id, title, message, type, report_id, read, created_at)
-          VALUES (@id, @uid, @title, @msg, @type, @rid, @read, @ca)
-          ON CONFLICT (id) DO UPDATE SET read = EXCLUDED.read
-        '''),
-        parameters: {
-          'id': n.id,
-          'uid': n.userId,
-          'title': n.title,
-          'msg': n.message,
-          'type': n.type,
-          'rid': n.reportId,
-          'read': n.read,
-          'ca': n.createdAt,
-        },
-      );
-    }
   }
 
   Future<void> completeOnboarding() async {
@@ -498,64 +290,93 @@ class AppState extends ChangeNotifier {
     required String location,
     required String profileInfo,
   }) async {
-    if (_users.any((u) => u.email.toLowerCase() == email.toLowerCase())) {
-      return 'An account with that email already exists.';
+    try {
+      final apiUser = await Database.instance.register(
+        fullName: fullName.trim(),
+        phone: phone.trim(),
+        email: email.trim().toLowerCase(),
+        password: password,
+        location: location.trim(),
+        profileInfo: profileInfo.trim(),
+      );
+
+      final user = _userFromApi(apiUser);
+      _users.removeWhere((u) => u.id == user.id);
+      _users.add(user);
+      _sessionUserId = user.id;
+
+      await _refreshReports();
+      await _persistAll();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return e.toString().replaceFirst('Exception: ', '');
     }
-    if (_users.any((u) => u.phone == phone)) {
-      return 'An account with that phone already exists.';
-    }
-
-    final salt = _randomSalt();
-    final user = UserAccount(
-      id: 'u_${DateTime.now().millisecondsSinceEpoch}',
-      fullName: fullName.trim(),
-      phone: phone.trim(),
-      email: email.trim().toLowerCase(),
-      passwordSalt: salt,
-      passwordHash: _hashPassword(password, salt),
-      location: location.trim(),
-      profileInfo: profileInfo.trim(),
-      createdAt: DateTime.now(),
-      isAdmin: false,
-    );
-
-    _users.add(user);
-    _sessionUserId = user.id;
-
-    _createNotification(
-      userId: user.id,
-      title: 'Registration successful',
-      message: 'Welcome to ReportLink, ${user.fullName}.',
-      type: 'account',
-    );
-
-    await _persistAll();
-    notifyListeners();
-    return null;
   }
 
-  Future<String?> login(
-      {required String emailOrPhone, required String password}) async {
-    final query = emailOrPhone.trim().toLowerCase();
-    final user = _users.firstWhereOrNull((u) =>
-        u.email.toLowerCase() == query ||
-        u.phone.trim().toLowerCase() == query);
-     if (user == null) {
-       return 'No account found with those credentials.';
-     }
+  Future<String?> login({
+    required String emailOrPhone,
+    required String password,
+  }) async {
+    try {
+      final apiUser = await Database.instance.login(emailOrPhone, password);
 
-    final hash = _hashPassword(password, user.passwordSalt);
-     if (hash != user.passwordHash) {
-       return 'Incorrect password.';
-     }
-    _sessionUserId = user.id;
-    await _persistAll();
-    notifyListeners();
-    return null;
+      final user = _userFromApi(apiUser);
+      _users.removeWhere((u) => u.id == user.id);
+      _users.add(user);
+      _sessionUserId = user.id;
+
+      await _refreshReports();
+      await _persistAll();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return e.toString().replaceFirst('Exception: ', '');
+    }
+  }
+
+  UserAccount _userFromApi(Map<String, dynamic> data) {
+    return UserAccount(
+      id: data['id']?.toString() ?? '',
+      fullName: (data['full_name'] ?? data['fullName'] ?? '').toString(),
+      phone: (data['phone'] ?? '').toString(),
+      email: (data['email'] ?? '').toString(),
+      passwordSalt: '',
+      passwordHash: '',
+      location: (data['location'] ?? '').toString(),
+      profileInfo: (data['profile_info'] ?? data['profileInfo'] ?? '')
+          .toString(),
+      createdAt:
+          DateTime.tryParse(
+            (data['created_at'] ?? data['createdAt'] ?? '').toString(),
+          ) ??
+          DateTime.now(),
+      isAdmin: data['is_admin'] == true || data['isAdmin'] == true,
+      profileImagePath: data['profile_image_path']?.toString(),
+    );
+  }
+
+  Future<void> _refreshReports() async {
+    final remoteReports = await Database.instance.getReports();
+    _reports
+      ..clear()
+      ..addAll(
+        remoteReports.map((report) {
+          final normalized = Map<String, dynamic>.from(report);
+          final serverStatus = normalized['status']?.toString() ?? 'pending';
+          normalized['status'] = switch (serverStatus) {
+            'reviewing' => 'underReview',
+            'in_progress' => 'inProgress',
+            _ => serverStatus,
+          };
+          return IncidentReport.fromMap(normalized);
+        }),
+      );
   }
 
   Future<void> logout() async {
     _sessionUserId = null;
+    await Database.instance.clearToken();
     await _persistAll();
     notifyListeners();
   }
@@ -567,9 +388,9 @@ class AppState extends ChangeNotifier {
     required String profileInfo,
   }) async {
     final user = currentUser;
-     if (user == null) {
-       return 'No authenticated user.';
-     }
+    if (user == null) {
+      return 'No authenticated user.';
+    }
 
     if (_users.any((u) => u.id != user.id && u.phone == phone.trim())) {
       return 'That phone number is already in use.';
@@ -590,14 +411,14 @@ class AppState extends ChangeNotifier {
     required String newPassword,
   }) async {
     final user = currentUser;
-     if (user == null) {
-       return 'No authenticated user.';
-     }
+    if (user == null) {
+      return 'No authenticated user.';
+    }
 
     final currentHash = _hashPassword(currentPassword, user.passwordSalt);
-     if (currentHash != user.passwordHash) {
-       return 'Current password is incorrect.';
-     }
+    if (currentHash != user.passwordHash) {
+      return 'Current password is incorrect.';
+    }
 
     final newSalt = _randomSalt();
     user.passwordSalt = newSalt;
@@ -646,9 +467,9 @@ class AppState extends ChangeNotifier {
 
   Future<String?> setAdminKeyAndPromoteCurrentUser(String passphrase) async {
     final user = currentUser;
-     if (user == null) {
-       return 'No authenticated user.';
-     }
+    if (user == null) {
+      return 'No authenticated user.';
+    }
     if (passphrase.trim().length < 8) {
       return 'Admin key must be at least 8 characters.';
     }
@@ -671,24 +492,24 @@ class AppState extends ChangeNotifier {
 
   Future<String?> promoteCurrentUserWithAdminKey(String passphrase) async {
     final user = currentUser;
-     if (user == null) {
-       return 'No authenticated user.';
-     }
-     if (_adminKeyHash == null) {
-       return 'No admin key configured on this device.';
-     }
+    if (user == null) {
+      return 'No authenticated user.';
+    }
+    if (_adminKeyHash == null) {
+      return 'No admin key configured on this device.';
+    }
 
     final parts = _adminKeyHash!.split(':');
-     if (parts.length != 2) {
-       return 'Admin key data is invalid.';
-     }
+    if (parts.length != 2) {
+      return 'Admin key data is invalid.';
+    }
     final salt = parts[0];
     final hash = parts[1];
     final incoming = _hashPassword(passphrase.trim(), salt);
 
-     if (incoming != hash) {
-       return 'Admin key is incorrect.';
-     }
+    if (incoming != hash) {
+      return 'Admin key is incorrect.';
+    }
     user.isAdmin = true;
     await _persistAll();
     notifyListeners();
@@ -703,8 +524,11 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> updateSettings(
-      {bool? darkMode, bool? notifications, String? language}) async {
+  Future<void> updateSettings({
+    bool? darkMode,
+    bool? notifications,
+    String? language,
+  }) async {
     if (darkMode != null) settings.darkMode = darkMode;
     if (notifications != null) settings.notificationsEnabled = notifications;
     if (language != null) settings.language = language;
@@ -721,9 +545,9 @@ class AppState extends ChangeNotifier {
 
   Future<String?> submitReport(ReportDraft draft) async {
     final user = currentUser;
-     if (user == null) {
-       return 'No authenticated user.';
-     }
+    if (user == null) {
+      return 'No authenticated user.';
+    }
 
     final now = DateTime.now();
     final report = IncidentReport(
@@ -748,25 +572,28 @@ class AppState extends ChangeNotifier {
           status: ReportStatus.pending.name,
           description: 'Submitted',
           timestamp: now,
-        )
+        ),
       ],
       createdAt: now,
       updatedAt: now,
     );
 
-    _reports.add(report);
+    try {
+      final saved = await Database.instance.createReport(report.toMap());
+      final normalized = Map<String, dynamic>.from(saved);
+      normalized['status'] = 'pending';
 
-    _createNotification(
-      userId: user.id,
-      title: 'Report successfully saved',
-      message: 'Your report ${report.id} was submitted.',
-      type: 'report',
-      reportId: report.id,
-    );
+      final savedReport = IncidentReport.fromMap(normalized);
+      _reports.removeWhere((r) => r.id == savedReport.id);
+      _reports.add(savedReport);
 
-    await _persistAll();
-    notifyListeners();
-    return report.id;
+      await _refreshReports();
+      await _persistAll();
+      notifyListeners();
+      return savedReport.id;
+    } catch (e) {
+      return e.toString().replaceFirst('Exception: ', '');
+    }
   }
 
   Future<String?> updateReportStatus({
@@ -779,34 +606,31 @@ class AppState extends ChangeNotifier {
       return 'Only an administrator can update status.';
     }
 
-    final report = _reports.firstWhereOrNull((r) => r.id == reportId);
-     if (report == null) {
-       return 'Report not found.';
-     }
+    final serverStatus = switch (status) {
+      ReportStatus.pending => 'pending',
+      ReportStatus.underReview => 'reviewing',
+      ReportStatus.assigned => 'in_progress',
+      ReportStatus.inProgress => 'in_progress',
+      ReportStatus.resolved => 'resolved',
+      ReportStatus.rejected => 'rejected',
+    };
 
-    report.status = status.name;
-    report.updatedAt = DateTime.now();
-    report.timeline.add(
-      ReportUpdate(
-        status: status.name,
-        description: note.trim().isEmpty
+    try {
+      await Database.instance.updateReportStatus(
+        reportId: reportId,
+        status: serverStatus,
+        note: note.trim().isEmpty
             ? 'Status updated to ${status.label}'
             : note.trim(),
-        timestamp: DateTime.now(),
-      ),
-    );
+      );
 
-    _createNotification(
-      userId: report.userId,
-      title: 'Report status changed',
-      message: '${report.id} is now ${status.label}.',
-      type: 'status',
-      reportId: report.id,
-    );
-
-    await _persistAll();
-    notifyListeners();
-    return null;
+      await _refreshReports();
+      await _persistAll();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return e.toString().replaceFirst('Exception: ', '');
+    }
   }
 
   void _createNotification({
@@ -817,16 +641,18 @@ class AppState extends ChangeNotifier {
     String? reportId,
   }) {
     if (!settings.notificationsEnabled) return;
-    _notifications.add(AppNotificationItem(
-      id: 'n_${DateTime.now().microsecondsSinceEpoch}',
-      userId: userId,
-      title: title,
-      message: message,
-      type: type,
-      reportId: reportId,
-      read: false,
-      createdAt: DateTime.now(),
-    ));
+    _notifications.add(
+      AppNotificationItem(
+        id: 'n_${DateTime.now().microsecondsSinceEpoch}',
+        userId: userId,
+        title: title,
+        message: message,
+        type: type,
+        reportId: reportId,
+        read: false,
+        createdAt: DateTime.now(),
+      ),
+    );
   }
 
   Future<void> markNotificationRead(String id) async {
@@ -849,62 +675,70 @@ class AppState extends ChangeNotifier {
 
   int reportsCountForCurrentUser() {
     final user = currentUser;
-     if (user == null) {
-       return 0;
-     }
-     if (user.isAdmin) {
-       return _reports.length;
-     }
+    if (user == null) {
+      return 0;
+    }
+    if (user.isAdmin) {
+      return _reports.length;
+    }
     return _reports.where((r) => r.userId == user.id).length;
   }
 
   int resolvedCountForCurrentUser() {
     final user = currentUser;
-     if (user == null) {
-       return 0;
-     }
+    if (user == null) {
+      return 0;
+    }
     if (user.isAdmin) {
       return _reports
           .where((r) => r.status == ReportStatus.resolved.name)
           .length;
     }
     return _reports
-        .where((r) =>
-            r.userId == user.id && r.status == ReportStatus.resolved.name)
+        .where(
+          (r) => r.userId == user.id && r.status == ReportStatus.resolved.name,
+        )
         .length;
   }
 
   Map<String, int> statusStats({bool all = false}) {
     final user = currentUser;
-     if (user == null) {
-       return {};
-     }
+    if (user == null) {
+      return {};
+    }
     final source = all || user.isAdmin
         ? _reports
         : _reports.where((r) => r.userId == user.id).toList();
 
     return {
       'Total': source.length,
-      'Pending': source.where((r) => r.status == ReportStatus.pending.name).length,
-      'Under Review':
-          source.where((r) => r.status == ReportStatus.underReview.name).length,
-      'Assigned':
-          source.where((r) => r.status == ReportStatus.assigned.name).length,
-      'In Progress':
-          source.where((r) => r.status == ReportStatus.inProgress.name).length,
-      'Resolved':
-          source.where((r) => r.status == ReportStatus.resolved.name).length,
-      'Rejected':
-          source.where((r) => r.status == ReportStatus.rejected.name).length,
+      'Pending': source
+          .where((r) => r.status == ReportStatus.pending.name)
+          .length,
+      'Under Review': source
+          .where((r) => r.status == ReportStatus.underReview.name)
+          .length,
+      'Assigned': source
+          .where((r) => r.status == ReportStatus.assigned.name)
+          .length,
+      'In Progress': source
+          .where((r) => r.status == ReportStatus.inProgress.name)
+          .length,
+      'Resolved': source
+          .where((r) => r.status == ReportStatus.resolved.name)
+          .length,
+      'Rejected': source
+          .where((r) => r.status == ReportStatus.rejected.name)
+          .length,
       'Critical': source.where((r) => r.priority == 'Critical').length,
     };
   }
 
   Map<String, int> categoryStats({bool all = false}) {
     final user = currentUser;
-     if (user == null) {
-       return {};
-     }
+    if (user == null) {
+      return {};
+    }
     final source = all || user.isAdmin
         ? _reports
         : _reports.where((r) => r.userId == user.id).toList();
@@ -917,9 +751,9 @@ class AppState extends ChangeNotifier {
 
   Map<String, int> priorityStats({bool all = false}) {
     final user = currentUser;
-     if (user == null) {
-       return {};
-     }
+    if (user == null) {
+      return {};
+    }
     final source = all || user.isAdmin
         ? _reports
         : _reports.where((r) => r.userId == user.id).toList();
@@ -1021,9 +855,9 @@ class ManualLocation {
   };
 
   factory ManualLocation.fromMap(Map<String, dynamic>? map) {
-     if (map == null) {
-       return ManualLocation();
-     }
+    if (map == null) {
+      return ManualLocation();
+    }
     return ManualLocation(
       area: map['area'] ?? '',
       town: map['town'] ?? '',
@@ -1035,9 +869,14 @@ class ManualLocation {
   }
 
   String toReadableString() {
-    final parts = [area, town, parish, district, landmark, directions]
-        .where((e) => e.trim().isNotEmpty)
-        .toList();
+    final parts = [
+      area,
+      town,
+      parish,
+      district,
+      landmark,
+      directions,
+    ].where((e) => e.trim().isNotEmpty).toList();
     return parts.join(', ');
   }
 }
@@ -1169,8 +1008,12 @@ class IncidentReport {
     description: map['description'],
     priority: map['priority'],
     contact: map['contact'] ?? '',
-    latitude: map['latitude'] != null ? (map['latitude'] as num).toDouble() : null,
-    longitude: map['longitude'] != null ? (map['longitude'] as num).toDouble() : null,
+    latitude: map['latitude'] != null
+        ? (map['latitude'] as num).toDouble()
+        : null,
+    longitude: map['longitude'] != null
+        ? (map['longitude'] as num).toDouble()
+        : null,
     locationDescription: map['locationDescription'] ?? '',
     manualLocation: ManualLocation.fromMap(
       Map<String, dynamic>.from(map['manualLocation'] ?? {}),
@@ -1218,16 +1061,17 @@ class AppNotificationItem {
     'createdAt': createdAt.toIso8601String(),
   };
 
-  factory AppNotificationItem.fromMap(Map<String, dynamic> map) => AppNotificationItem(
-    id: map['id'],
-    userId: map['userId'],
-    title: map['title'],
-    message: map['message'],
-    type: map['type'],
-    reportId: map['reportId'],
-    read: map['read'] ?? false,
-    createdAt: DateTime.parse(map['createdAt']),
-  );
+  factory AppNotificationItem.fromMap(Map<String, dynamic> map) =>
+      AppNotificationItem(
+        id: map['id'],
+        userId: map['userId'],
+        title: map['title'],
+        message: map['message'],
+        type: map['type'],
+        reportId: map['reportId'],
+        read: map['read'] ?? false,
+        createdAt: DateTime.parse(map['createdAt']),
+      );
 }
 
 class ReportDraft {
@@ -1488,9 +1332,16 @@ class SplashScreen extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.report_gmailerrorred, size: 60, color: Color(0xFFE15712)),
+              Icon(
+                Icons.report_gmailerrorred,
+                size: 60,
+                color: Color(0xFFE15712),
+              ),
               SizedBox(height: 12),
-              Text('ReportLink', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700)),
+              Text(
+                'ReportLink',
+                style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700),
+              ),
               SizedBox(height: 12),
               CircularProgressIndicator(),
             ],
@@ -1533,15 +1384,16 @@ class OnboardingScreen extends StatelessWidget {
                     flex: 2,
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment:
-                      compact ? CrossAxisAlignment.center : CrossAxisAlignment.start,
+                      crossAxisAlignment: compact
+                          ? CrossAxisAlignment.center
+                          : CrossAxisAlignment.start,
                       children: [
                         Text(
                           'Emergency reporting. Community safety. Fast action.',
-                          textAlign: compact ? TextAlign.center : TextAlign.left,
-                          style: Theme.of(context)
-                              .textTheme
-                              .headlineSmall
+                          textAlign: compact
+                              ? TextAlign.center
+                              : TextAlign.left,
+                          style: Theme.of(context).textTheme.headlineSmall
                               ?.copyWith(fontWeight: FontWeight.w700),
                         ),
                         const SizedBox(height: 12),
@@ -1556,7 +1408,7 @@ class OnboardingScreen extends StatelessWidget {
                         ),
                       ],
                     ),
-                  )
+                  ),
                 ],
               ),
             ),
@@ -1630,7 +1482,8 @@ class _AuthScreenState extends State<AuthScreen> {
     setState(() => loading = false);
 
     if (error != null) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error)));
     }
   }
 
@@ -1654,8 +1507,13 @@ class _AuthScreenState extends State<AuthScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('ReportLink',
-                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 24)),
+                        const Text(
+                          'ReportLink',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 24,
+                          ),
+                        ),
                         const SizedBox(height: 8),
                         Text(
                           isLogin
@@ -1666,40 +1524,54 @@ class _AuthScreenState extends State<AuthScreen> {
                         SegmentedButton<bool>(
                           segments: const [
                             ButtonSegment(value: true, label: Text('Login')),
-                            ButtonSegment(value: false, label: Text('Register')),
+                            ButtonSegment(
+                              value: false,
+                              label: Text('Register'),
+                            ),
                           ],
                           selected: {isLogin},
-                          onSelectionChanged: (v) => setState(() => isLogin = v.first),
+                          onSelectionChanged: (v) =>
+                              setState(() => isLogin = v.first),
                         ),
                         const SizedBox(height: 16),
                         if (isLogin) ...[
                           TextFormField(
                             controller: loginEmailPhone,
-                            decoration:
-                            const InputDecoration(labelText: 'Email or Phone number'),
-                            validator: (v) =>
-                            (v == null || v.trim().isEmpty) ? 'Enter email or phone' : null,
+                            decoration: const InputDecoration(
+                              labelText: 'Email or Phone number',
+                            ),
+                            validator: (v) => (v == null || v.trim().isEmpty)
+                                ? 'Enter email or phone'
+                                : null,
                           ),
                           const SizedBox(height: 12),
                           TextFormField(
                             controller: loginPassword,
-                            decoration: const InputDecoration(labelText: 'Password'),
+                            decoration: const InputDecoration(
+                              labelText: 'Password',
+                            ),
                             obscureText: true,
-                            validator: (v) =>
-                            (v == null || v.length < 6) ? 'Password is required' : null,
+                            validator: (v) => (v == null || v.length < 6)
+                                ? 'Password is required'
+                                : null,
                           ),
                         ] else ...[
                           TextFormField(
                             controller: regName,
-                            decoration: const InputDecoration(labelText: 'Full name'),
-                            validator: (v) =>
-                            (v == null || v.trim().length < 3) ? 'Enter full name' : null,
+                            decoration: const InputDecoration(
+                              labelText: 'Full name',
+                            ),
+                            validator: (v) => (v == null || v.trim().length < 3)
+                                ? 'Enter full name'
+                                : null,
                           ),
                           const SizedBox(height: 12),
                           TextFormField(
                             controller: regPhone,
                             keyboardType: TextInputType.phone,
-                            decoration: const InputDecoration(labelText: 'Phone number'),
+                            decoration: const InputDecoration(
+                              labelText: 'Phone number',
+                            ),
                             validator: (v) => (v == null || v.trim().length < 8)
                                 ? 'Enter valid phone number'
                                 : null,
@@ -1708,22 +1580,30 @@ class _AuthScreenState extends State<AuthScreen> {
                           TextFormField(
                             controller: regEmail,
                             keyboardType: TextInputType.emailAddress,
-                            decoration: const InputDecoration(labelText: 'Email address'),
-                            validator: (v) =>
-                            (v == null || !v.contains('@')) ? 'Enter valid email' : null,
+                            decoration: const InputDecoration(
+                              labelText: 'Email address',
+                            ),
+                            validator: (v) => (v == null || !v.contains('@'))
+                                ? 'Enter valid email'
+                                : null,
                           ),
                           const SizedBox(height: 12),
                           TextFormField(
                             controller: regPassword,
-                            decoration: const InputDecoration(labelText: 'Password'),
+                            decoration: const InputDecoration(
+                              labelText: 'Password',
+                            ),
                             obscureText: true,
-                            validator: (v) =>
-                            (v == null || v.length < 8) ? 'At least 8 characters' : null,
+                            validator: (v) => (v == null || v.length < 8)
+                                ? 'At least 8 characters'
+                                : null,
                           ),
                           const SizedBox(height: 12),
                           TextFormField(
                             controller: regConfirm,
-                            decoration: const InputDecoration(labelText: 'Confirm password'),
+                            decoration: const InputDecoration(
+                              labelText: 'Confirm password',
+                            ),
                             obscureText: true,
                             validator: (v) => v != regPassword.text
                                 ? 'Password confirmation does not match'
@@ -1733,7 +1613,9 @@ class _AuthScreenState extends State<AuthScreen> {
                           TextFormField(
                             controller: regLocation,
                             decoration: const InputDecoration(
-                                labelText: 'Location (optional)', hintText: 'District/Town'),
+                              labelText: 'Location (optional)',
+                              hintText: 'District/Town',
+                            ),
                           ),
                           const SizedBox(height: 12),
                           TextFormField(
@@ -1750,11 +1632,13 @@ class _AuthScreenState extends State<AuthScreen> {
                           width: double.infinity,
                           child: FilledButton(
                             onPressed: loading ? null : _submit,
-                            child: Text(loading
-                                ? 'Please wait...'
-                                : (isLogin ? 'Login' : 'Create Account')),
+                            child: Text(
+                              loading
+                                  ? 'Please wait...'
+                                  : (isLogin ? 'Login' : 'Create Account'),
+                            ),
                           ),
-                        )
+                        ),
                       ],
                     ),
                   ),
@@ -1787,7 +1671,8 @@ class _HomeShellState extends State<HomeShell> {
       const NavDestinationData('Dashboard', Icons.dashboard),
       const NavDestinationData('My Reports', Icons.assignment),
       const NavDestinationData('Profile', Icons.person),
-      if (user.isAdmin) const NavDestinationData('Admin', Icons.admin_panel_settings),
+      if (user.isAdmin)
+        const NavDestinationData('Admin', Icons.admin_panel_settings),
       const NavDestinationData('Settings', Icons.settings),
     ];
 
@@ -1817,7 +1702,8 @@ class _HomeShellState extends State<HomeShell> {
                 onPressed: () async {
                   await Navigator.of(context).push(
                     MaterialPageRoute(
-                      builder: (_) => NotificationsPage(appState: widget.appState),
+                      builder: (_) =>
+                          NotificationsPage(appState: widget.appState),
                     ),
                   );
                   if (mounted) setState(() {});
@@ -1838,7 +1724,7 @@ class _HomeShellState extends State<HomeShell> {
                       style: const TextStyle(fontSize: 9, color: Colors.white),
                     ),
                   ),
-                )
+                ),
             ],
           ),
           Stack(
@@ -1865,42 +1751,45 @@ class _HomeShellState extends State<HomeShell> {
       body: SafeArea(
         child: isWide
             ? Row(
-          children: [
-            NavigationRail(
-              selectedIndex: _index,
-              onDestinationSelected: (v) => setState(() => _index = v),
-              labelType: NavigationRailLabelType.all,
-              destinations: [
-                for (final item in destinations)
-                  NavigationRailDestination(
-                    icon: Icon(item.icon),
-                    label: Text(item.label),
-                  )
-              ],
-            ),
-            const VerticalDivider(width: 1),
-            Expanded(
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 1280),
-                  child: body,
-                ),
-              ),
-            ),
-          ],
-        )
+                children: [
+                  NavigationRail(
+                    selectedIndex: _index,
+                    onDestinationSelected: (v) => setState(() => _index = v),
+                    labelType: NavigationRailLabelType.all,
+                    destinations: [
+                      for (final item in destinations)
+                        NavigationRailDestination(
+                          icon: Icon(item.icon),
+                          label: Text(item.label),
+                        ),
+                    ],
+                  ),
+                  const VerticalDivider(width: 1),
+                  Expanded(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1280),
+                        child: body,
+                      ),
+                    ),
+                  ),
+                ],
+              )
             : body,
       ),
       bottomNavigationBar: isWide
           ? null
           : NavigationBar(
-        selectedIndex: _index,
-        onDestinationSelected: (v) => setState(() => _index = v),
-        destinations: [
-          for (final item in destinations)
-            NavigationDestination(icon: Icon(item.icon), label: item.label)
-        ],
-      ),
+              selectedIndex: _index,
+              onDestinationSelected: (v) => setState(() => _index = v),
+              destinations: [
+                for (final item in destinations)
+                  NavigationDestination(
+                    icon: Icon(item.icon),
+                    label: item.label,
+                  ),
+              ],
+            ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _openReportFlow,
         icon: const Icon(Icons.add_alert),
@@ -1911,7 +1800,9 @@ class _HomeShellState extends State<HomeShell> {
 
   Future<void> _openReportFlow() async {
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => ReportFlowScreen(appState: widget.appState)),
+      MaterialPageRoute(
+        builder: (_) => ReportFlowScreen(appState: widget.appState),
+      ),
     );
     if (!context.mounted) return;
     setState(() {});
@@ -1937,9 +1828,15 @@ class DashboardPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final reports = appState.myReports;
-    final stats = appState.statusStats(all: appState.currentUser?.isAdmin ?? false);
+    final stats = appState.statusStats(
+      all: appState.currentUser?.isAdmin ?? false,
+    );
     final width = MediaQuery.of(context).size.width;
-    final columns = width >= 1200 ? 4 : width >= 800 ? 3 : 2;
+    final columns = width >= 1200
+        ? 4
+        : width >= 800
+        ? 3
+        : 2;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16),
@@ -1954,14 +1851,24 @@ class DashboardPage extends StatelessWidget {
                 runSpacing: 12,
                 children: [
                   ConstrainedBox(
-                    constraints: const BoxConstraints(minWidth: 220, maxWidth: 700),
+                    constraints: const BoxConstraints(
+                      minWidth: 220,
+                      maxWidth: 700,
+                    ),
                     child: const Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Quick Emergency Report',
-                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
+                        Text(
+                          'Quick Emergency Report',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 18,
+                          ),
+                        ),
                         SizedBox(height: 4),
-                        Text('Start fast, review details, then confirm submission.'),
+                        Text(
+                          'Start fast, review details, then confirm submission.',
+                        ),
                       ],
                     ),
                   ),
@@ -1985,21 +1892,36 @@ class DashboardPage extends StatelessWidget {
             mainAxisSpacing: 10,
             crossAxisSpacing: 10,
             children: [
-              _StatCard(label: 'Total Reports', value: '${stats['Total'] ?? 0}', icon: Icons.list),
               _StatCard(
-                  label: 'Pending', value: '${stats['Pending'] ?? 0}', icon: Icons.pending_actions),
+                label: 'Total Reports',
+                value: '${stats['Total'] ?? 0}',
+                icon: Icons.list,
+              ),
               _StatCard(
-                  label: 'In Progress',
-                  value: '${stats['In Progress'] ?? 0}',
-                  icon: Icons.engineering),
+                label: 'Pending',
+                value: '${stats['Pending'] ?? 0}',
+                icon: Icons.pending_actions,
+              ),
               _StatCard(
-                  label: 'Resolved', value: '${stats['Resolved'] ?? 0}', icon: Icons.verified),
+                label: 'In Progress',
+                value: '${stats['In Progress'] ?? 0}',
+                icon: Icons.engineering,
+              ),
               _StatCard(
-                  label: 'Critical', value: '${stats['Critical'] ?? 0}', icon: Icons.priority_high),
+                label: 'Resolved',
+                value: '${stats['Resolved'] ?? 0}',
+                icon: Icons.verified,
+              ),
               _StatCard(
-                  label: 'Unread Alerts',
-                  value: '${appState.unreadNotificationCount}',
-                  icon: Icons.notifications_active),
+                label: 'Critical',
+                value: '${stats['Critical'] ?? 0}',
+                icon: Icons.priority_high,
+              ),
+              _StatCard(
+                label: 'Unread Alerts',
+                value: '${appState.unreadNotificationCount}',
+                icon: Icons.notifications_active,
+              ),
             ],
           ),
           const SizedBox(height: 16),
@@ -2014,16 +1936,20 @@ class DashboardPage extends StatelessWidget {
               onAction: onQuickReport,
             )
           else
-            ...reports.take(4).map(
+            ...reports
+                .take(4)
+                .map(
                   (r) => Card(
-                child: ListTile(
-                  title: Text('${r.id} • ${r.title}'),
-                  subtitle: Text('${r.category} • ${r.subcategory}\n${r.locationDescription}'),
-                  isThreeLine: true,
-                  trailing: StatusChip(status: r.status),
+                    child: ListTile(
+                      title: Text('${r.id} â€¢ ${r.title}'),
+                      subtitle: Text(
+                        '${r.category} â€¢ ${r.subcategory}\n${r.locationDescription}',
+                      ),
+                      isThreeLine: true,
+                      trailing: StatusChip(status: r.status),
+                    ),
+                  ),
                 ),
-              ),
-            )
         ],
       ),
     );
@@ -2031,7 +1957,11 @@ class DashboardPage extends StatelessWidget {
 }
 
 class _StatCard extends StatelessWidget {
-  const _StatCard({required this.label, required this.value, required this.icon});
+  const _StatCard({
+    required this.label,
+    required this.value,
+    required this.icon,
+  });
   final String label;
   final String value;
   final IconData icon;
@@ -2126,13 +2056,15 @@ class _MyReportsPageState extends State<MyReportsPage> {
 
     final query = queryCtrl.text.trim().toLowerCase();
     final filtered = reports.where((r) {
-      final statusOk = statusFilter == 'All' ||
+      final statusOk =
+          statusFilter == 'All' ||
           r.status == _statusFromLabel(statusFilter)?.name ||
           (statusFilter == 'Pending' && r.status == ReportStatus.pending.name);
       final priOk = priorityFilter == 'All' || r.priority == priorityFilter;
       final catOk = categoryFilter == 'All' || r.category == categoryFilter;
       final dateOk = _dateOk(r.createdAt, dateFilter);
-      final searchOk = query.isEmpty ||
+      final searchOk =
+          query.isEmpty ||
           r.id.toLowerCase().contains(query) ||
           r.title.toLowerCase().contains(query) ||
           r.category.toLowerCase().contains(query) ||
@@ -2160,91 +2092,122 @@ class _MyReportsPageState extends State<MyReportsPage> {
                   ),
                 ),
               ),
-              _dropdown('Status', statusFilter,
-                  ['All', 'Pending', 'Under Review', 'Assigned', 'In Progress', 'Resolved', 'Rejected'],
-                      (v) => setState(() => statusFilter = v!)),
-              _dropdown('Priority', priorityFilter, ['All', 'Low', 'Medium', 'High', 'Critical'],
-                      (v) => setState(() => priorityFilter = v!)),
-              _dropdown('Category', categoryFilter, categories,
-                      (v) => setState(() => categoryFilter = v!)),
-              _dropdown('Date', dateFilter, ['Any', 'Today', 'Last 7 Days', 'Last 30 Days'],
-                      (v) => setState(() => dateFilter = v!)),
+              _dropdown('Status', statusFilter, [
+                'All',
+                'Pending',
+                'Under Review',
+                'Assigned',
+                'In Progress',
+                'Resolved',
+                'Rejected',
+              ], (v) => setState(() => statusFilter = v!)),
+              _dropdown('Priority', priorityFilter, [
+                'All',
+                'Low',
+                'Medium',
+                'High',
+                'Critical',
+              ], (v) => setState(() => priorityFilter = v!)),
+              _dropdown(
+                'Category',
+                categoryFilter,
+                categories,
+                (v) => setState(() => categoryFilter = v!),
+              ),
+              _dropdown('Date', dateFilter, [
+                'Any',
+                'Today',
+                'Last 7 Days',
+                'Last 30 Days',
+              ], (v) => setState(() => dateFilter = v!)),
             ],
           ),
         ),
         Expanded(
           child: filtered.isEmpty
               ? EmptyStateCard(
-            icon: Icons.search_off,
-            title: reports.isEmpty ? 'No reports yet' : 'No search results',
-            subtitle: reports.isEmpty
-                ? "You haven't submitted any reports."
-                : 'No reports matched your search.',
-          )
+                  icon: Icons.search_off,
+                  title: reports.isEmpty
+                      ? 'No reports yet'
+                      : 'No search results',
+                  subtitle: reports.isEmpty
+                      ? "You haven't submitted any reports."
+                      : 'No reports matched your search.',
+                )
               : ListView.builder(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-            itemCount: filtered.length,
-            itemBuilder: (context, index) {
-              final r = filtered[index];
-              return Card(
-                child: ListTile(
-                  onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                      builder: (_) => ReportDetailsScreen(
-                        report: r,
-                        appState: widget.appState,
-                        adminMode: widget.appState.currentUser?.isAdmin ?? false,
-                      ))),
-                  title: Text('${r.id} • ${r.title}'),
-                  subtitle: Text('${r.category} → ${r.subcategory}\n${r.locationDescription}'),
-                  isThreeLine: true,
-                  trailing: StatusChip(status: r.status),
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+                  itemCount: filtered.length,
+                  itemBuilder: (context, index) {
+                    final r = filtered[index];
+                    return Card(
+                      child: ListTile(
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => ReportDetailsScreen(
+                              report: r,
+                              appState: widget.appState,
+                              adminMode:
+                                  widget.appState.currentUser?.isAdmin ?? false,
+                            ),
+                          ),
+                        ),
+                        title: Text('${r.id} â€¢ ${r.title}'),
+                        subtitle: Text(
+                          '${r.category} â†’ ${r.subcategory}\n${r.locationDescription}',
+                        ),
+                        isThreeLine: true,
+                        trailing: StatusChip(status: r.status),
+                      ),
+                    );
+                  },
                 ),
-              );
-            },
-          ),
-        )
+        ),
       ],
     );
   }
 
   bool _dateOk(DateTime date, String filter) {
     final now = DateTime.now();
-     if (filter == 'Any') {
-       return true;
-     }
-    if (filter == 'Today') {
-      return date.year == now.year && date.month == now.month && date.day == now.day;
+    if (filter == 'Any') {
+      return true;
     }
-     if (filter == 'Last 7 Days') {
-       return date.isAfter(now.subtract(const Duration(days: 7)));
-     }
-     if (filter == 'Last 30 Days') {
-       return date.isAfter(now.subtract(const Duration(days: 30)));
-     }
+    if (filter == 'Today') {
+      return date.year == now.year &&
+          date.month == now.month &&
+          date.day == now.day;
+    }
+    if (filter == 'Last 7 Days') {
+      return date.isAfter(now.subtract(const Duration(days: 7)));
+    }
+    if (filter == 'Last 30 Days') {
+      return date.isAfter(now.subtract(const Duration(days: 30)));
+    }
     return true;
   }
 
   ReportStatus? _statusFromLabel(String label) {
     for (final s in ReportStatus.values) {
-       if (s.label == label) {
-         return s;
-       }
+      if (s.label == label) {
+        return s;
+      }
     }
     return null;
   }
 
   Widget _dropdown(
-      String label,
-      String value,
-      List<String> items,
-      ValueChanged<String?> onChanged,
-      ) {
+    String label,
+    String value,
+    List<String> items,
+    ValueChanged<String?> onChanged,
+  ) {
     return SizedBox(
       width: 180,
       child: DropdownButtonFormField<String>(
         initialValue: value,
         decoration: InputDecoration(labelText: label),
-        items: items.map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+        items: items
+            .map((e) => DropdownMenuItem(value: e, child: Text(e)))
+            .toList(),
         onChanged: onChanged,
       ),
     );
@@ -2264,70 +2227,91 @@ class NotificationsPage extends StatelessWidget {
           padding: const EdgeInsets.all(12),
           child: Row(
             children: [
-              Text('Notifications', style: Theme.of(context).textTheme.titleLarge),
+              Text(
+                'Notifications',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
               const Spacer(),
               TextButton.icon(
-                onPressed: items.isEmpty ? null : appState.markAllNotificationsRead,
+                onPressed: items.isEmpty
+                    ? null
+                    : appState.markAllNotificationsRead,
                 icon: const Icon(Icons.done_all),
                 label: const Text('Mark all read'),
-              )
+              ),
             ],
           ),
         ),
         Expanded(
           child: items.isEmpty
               ? const EmptyStateCard(
-            icon: Icons.notifications_none,
-            title: 'No Notifications',
-            subtitle: "You're all caught up.",
-          )
+                  icon: Icons.notifications_none,
+                  title: 'No Notifications',
+                  subtitle: "You're all caught up.",
+                )
               : ListView.builder(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            itemCount: items.length,
-            itemBuilder: (context, index) {
-              final n = items[index];
-              return Card(
-                child: ListTile(
-                  onTap: () async {
-                    await appState.markNotificationRead(n.id);
-                    if (!context.mounted) return;
-                    final userId = appState.currentUser?.id ?? '';
-                    final report = n.reportId == null
-                        ? null
-                        : appState.myReports.firstWhereOrNull((r) => r.id == n.reportId);
-                    Navigator.of(context).push(MaterialPageRoute(
-                      builder: (_) => NotificationDetailScreen(
-                        notificationId: n.id,
-                        title: n.title,
-                        message: n.message,
-                        createdAt: n.createdAt,
-                        userId: userId,
-                        reportId: n.reportId,
-                        onOpenReport: report == null
-                            ? null
-                            : () {
-                                Navigator.of(context).push(MaterialPageRoute(
-                                  builder: (_) => ReportDetailsScreen(
-                                    report: report,
-                                    appState: appState,
-                                    adminMode: appState.currentUser?.isAdmin ?? false,
-                                  ),
-                                ));
-                              },
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                  itemCount: items.length,
+                  itemBuilder: (context, index) {
+                    final n = items[index];
+                    return Card(
+                      child: ListTile(
+                        onTap: () async {
+                          await appState.markNotificationRead(n.id);
+                          if (!context.mounted) return;
+                          final userId = appState.currentUser?.id ?? '';
+                          final report = n.reportId == null
+                              ? null
+                              : appState.myReports.firstWhereOrNull(
+                                  (r) => r.id == n.reportId,
+                                );
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => NotificationDetailScreen(
+                                notificationId: n.id,
+                                title: n.title,
+                                message: n.message,
+                                createdAt: n.createdAt,
+                                userId: userId,
+                                reportId: n.reportId,
+                                onOpenReport: report == null
+                                    ? null
+                                    : () {
+                                        Navigator.of(context).push(
+                                          MaterialPageRoute(
+                                            builder: (_) => ReportDetailsScreen(
+                                              report: report,
+                                              appState: appState,
+                                              adminMode:
+                                                  appState
+                                                      .currentUser
+                                                      ?.isAdmin ??
+                                                  false,
+                                            ),
+                                          ),
+                                        );
+                                      },
+                              ),
+                            ),
+                          );
+                        },
+                        leading: Icon(
+                          n.read
+                              ? Icons.mark_email_read
+                              : Icons.mark_email_unread,
+                          color: n.read
+                              ? null
+                              : Theme.of(context).colorScheme.primary,
+                        ),
+                        title: Text(n.title),
+                        subtitle: Text(
+                          '${n.message}\n${formatDateTime(n.createdAt)}',
+                        ),
+                        isThreeLine: true,
                       ),
-                    ));
+                    );
                   },
-                  leading: Icon(
-                    n.read ? Icons.mark_email_read : Icons.mark_email_unread,
-                    color: n.read ? null : Theme.of(context).colorScheme.primary,
-                  ),
-                  title: Text(n.title),
-                  subtitle: Text('${n.message}\n${formatDateTime(n.createdAt)}'),
-                  isThreeLine: true,
                 ),
-              );
-            },
-          ),
         ),
       ],
     );
@@ -2388,11 +2372,20 @@ class _ProfilePageState extends State<ProfilePage> {
                   children: [
                     CircleAvatar(
                       radius: 38,
-                      child: Text(user.fullName.isNotEmpty ? user.fullName[0].toUpperCase() : 'U'),
+                      child: Text(
+                        user.fullName.isNotEmpty
+                            ? user.fullName[0].toUpperCase()
+                            : 'U',
+                      ),
                     ),
                     const SizedBox(height: 10),
-                    Text(user.fullName,
-                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 20)),
+                    Text(
+                      user.fullName,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 20,
+                      ),
+                    ),
                     Text(user.email),
                     if (user.isAdmin)
                       const Padding(
@@ -2427,13 +2420,18 @@ class _ProfilePageState extends State<ProfilePage> {
                   children: [
                     Row(
                       children: [
-                        const Text('Profile Details',
-                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
+                        const Text(
+                          'Profile Details',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 18,
+                          ),
+                        ),
                         const Spacer(),
                         TextButton(
                           onPressed: () => setState(() => editing = !editing),
                           child: Text(editing ? 'Cancel' : 'Edit'),
-                        )
+                        ),
                       ],
                     ),
                     const SizedBox(height: 8),
@@ -2460,7 +2458,9 @@ class _ProfilePageState extends State<ProfilePage> {
                       enabled: editing,
                       minLines: 2,
                       maxLines: 3,
-                      decoration: const InputDecoration(labelText: 'Profile Info'),
+                      decoration: const InputDecoration(
+                        labelText: 'Profile Info',
+                      ),
                     ),
                     if (editing) ...[
                       const SizedBox(height: 12),
@@ -2481,8 +2481,8 @@ class _ProfilePageState extends State<ProfilePage> {
                           }
                         },
                         child: const Text('Save Profile Changes'),
-                      )
-                    ]
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2507,7 +2507,10 @@ class _ProfilePageState extends State<ProfilePage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(value, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+          Text(
+            value,
+            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+          ),
           Text(label),
         ],
       ),
@@ -2544,7 +2547,10 @@ class _ChangePasswordCardState extends State<ChangePasswordCard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Change Password', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
+            const Text(
+              'Change Password',
+              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
+            ),
             const SizedBox(height: 8),
             TextField(
               controller: currentCtrl,
@@ -2561,19 +2567,25 @@ class _ChangePasswordCardState extends State<ChangePasswordCard> {
             TextField(
               controller: confirmCtrl,
               obscureText: true,
-              decoration: const InputDecoration(labelText: 'Confirm new password'),
+              decoration: const InputDecoration(
+                labelText: 'Confirm new password',
+              ),
             ),
             const SizedBox(height: 12),
             FilledButton(
               onPressed: () async {
                 if (newCtrl.text.length < 8) {
-                  ScaffoldMessenger.of(context)
-                      .showSnackBar(const SnackBar(content: Text('New password too short.')));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('New password too short.')),
+                  );
                   return;
                 }
                 if (newCtrl.text != confirmCtrl.text) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Password confirmation does not match.')));
+                    const SnackBar(
+                      content: Text('Password confirmation does not match.'),
+                    ),
+                  );
                   return;
                 }
                 final err = await widget.appState.changePassword(
@@ -2582,17 +2594,21 @@ class _ChangePasswordCardState extends State<ChangePasswordCard> {
                 );
                 if (!context.mounted) return;
                 if (err != null) {
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(err)));
                 } else {
                   currentCtrl.clear();
                   newCtrl.clear();
                   confirmCtrl.clear();
                   ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Password updated successfully.')));
+                    const SnackBar(
+                      content: Text('Password updated successfully.'),
+                    ),
+                  );
                 }
               },
               child: const Text('Update Password'),
-            )
+            ),
           ],
         ),
       ),
@@ -2612,8 +2628,10 @@ class AccountActionsCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Account Management',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
+            const Text(
+              'Account Management',
+              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
+            ),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -2626,10 +2644,11 @@ class AccountActionsCard extends StatelessWidget {
                 ),
                 OutlinedButton.icon(
                   onPressed: () async {
-                    final ok = await showConfirm(context,
-                        title: 'Clear My Local Data',
-                        message:
-                        'This will remove your reports and notifications from this device.');
+                    final ok = await showConfirm(
+                      context,
+                      title: 'Clear My Local Data',
+                      message: 'This will remove your reports and notifications from this device.',
+                    );
                     if (ok) await appState.clearCurrentUserDataOnly();
                   },
                   icon: const Icon(Icons.cleaning_services),
@@ -2637,17 +2656,18 @@ class AccountActionsCard extends StatelessWidget {
                 ),
                 FilledButton.tonalIcon(
                   onPressed: () async {
-                    final ok = await showConfirm(context,
-                        title: 'Delete Account',
-                        message:
-                        'This will permanently delete your local account, reports and notifications.');
+                    final ok = await showConfirm(
+                      context,
+                      title: 'Delete Account',
+                      message: 'This will permanently delete your local account, reports and notifications.',
+                    );
                     if (ok) await appState.deleteCurrentAccount();
                   },
                   icon: const Icon(Icons.delete_forever),
                   label: const Text('Delete Account'),
                 ),
               ],
-            )
+            ),
           ],
         ),
       ),
@@ -2684,7 +2704,9 @@ class SettingsPage extends StatelessWidget {
                 value: appState.settings.notificationsEnabled,
                 onChanged: (v) => appState.updateSettings(notifications: v),
                 title: const Text('Notifications'),
-                subtitle: const Text('Store and show local notification history'),
+                subtitle: const Text(
+                  'Store and show local notification history',
+                ),
               ),
             ),
             Card(
@@ -2707,7 +2729,8 @@ class SettingsPage extends StatelessWidget {
                 leading: const Icon(Icons.location_on),
                 title: const Text('Location permissions information'),
                 subtitle: const Text(
-                    'Location is requested only when creating reports. Manual location entry is always available.'),
+                  'Location is requested only when creating reports. Manual location entry is always available.',
+                ),
               ),
             ),
             Card(
@@ -2750,8 +2773,13 @@ class SettingsPage extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('Administrator Access',
-                        style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                    const Text(
+                      'Administrator Access',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 16,
+                      ),
+                    ),
                     const SizedBox(height: 8),
                     if (!user.isAdmin)
                       Wrap(
@@ -2759,7 +2787,8 @@ class SettingsPage extends StatelessWidget {
                         runSpacing: 8,
                         children: [
                           FilledButton.tonal(
-                            onPressed: () => _showAdminKeyPrompt(context, create: false),
+                            onPressed: () =>
+                                _showAdminKeyPrompt(context, create: false),
                             child: const Text('Enable Admin Using Key'),
                           ),
                         ],
@@ -2770,7 +2799,8 @@ class SettingsPage extends StatelessWidget {
                         runSpacing: 8,
                         children: [
                           FilledButton.tonal(
-                            onPressed: () => _showAdminKeyPrompt(context, create: true),
+                            onPressed: () =>
+                                _showAdminKeyPrompt(context, create: true),
                             child: const Text('Create/Rotate Admin Key'),
                           ),
                           OutlinedButton(
@@ -2778,7 +2808,7 @@ class SettingsPage extends StatelessWidget {
                             child: const Text('Disable My Admin Mode'),
                           ),
                         ],
-                      )
+                      ),
                   ],
                 ),
               ),
@@ -2788,22 +2818,29 @@ class SettingsPage extends StatelessWidget {
               child: ListTile(
                 leading: const Icon(Icons.delete_sweep),
                 title: const Text('Clear all local app data'),
-                subtitle: const Text('Removes users, reports, notifications, session and onboarding state.'),
+                subtitle: const Text(
+                  'Removes users, reports, notifications, session and onboarding state.',
+                ),
                 onTap: () async {
-                  final ok = await showConfirm(context,
-                      title: 'Clear all app data',
-                      message: 'This action cannot be undone.');
+                  final ok = await showConfirm(
+                    context,
+                    title: 'Clear all app data',
+                    message: 'This action cannot be undone.',
+                  );
                   if (ok) await appState.clearAllLocalData();
                 },
               ),
-            )
+            ),
           ],
         ),
       ),
     );
   }
 
-  Future<void> _showAdminKeyPrompt(BuildContext context, {required bool create}) async {
+  Future<void> _showAdminKeyPrompt(
+    BuildContext context, {
+    required bool create,
+  }) async {
     final ctrl = TextEditingController();
     final formKey = GlobalKey<FormState>();
     final ok = await showDialog<bool>(
@@ -2824,10 +2861,15 @@ class SettingsPage extends StatelessWidget {
           ),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
             onPressed: () {
-              if (formKey.currentState!.validate()) Navigator.pop(context, true);
+              if (formKey.currentState!.validate()) {
+                Navigator.pop(context, true);
+              }
             },
             child: const Text('Continue'),
           ),
@@ -2844,7 +2886,11 @@ class SettingsPage extends StatelessWidget {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(create ? 'Admin key saved.' : 'Administrator mode enabled.')),
+        SnackBar(
+          content: Text(
+            create ? 'Admin key saved.' : 'Administrator mode enabled.',
+          ),
+        ),
       );
     }
   }
@@ -2874,13 +2920,18 @@ class _AdminPageState extends State<AdminPage> {
     final stats = widget.appState.statusStats(all: true);
     final filtered = reports.where((r) {
       final q = queryCtrl.text.trim().toLowerCase();
-      final matchesQuery = q.isEmpty ||
+      final matchesQuery =
+          q.isEmpty ||
           r.id.toLowerCase().contains(q) ||
           r.title.toLowerCase().contains(q) ||
           r.category.toLowerCase().contains(q) ||
           r.locationDescription.toLowerCase().contains(q);
-      final statusOk = statusFilter == 'All' ||
-          r.status == ReportStatus.values.firstWhere((e) => e.label == statusFilter).name;
+      final statusOk =
+          statusFilter == 'All' ||
+          r.status ==
+              ReportStatus.values
+                  .firstWhere((e) => e.label == statusFilter)
+                  .name;
       return matchesQuery && statusOk;
     }).toList();
 
@@ -2924,60 +2975,66 @@ class _AdminPageState extends State<AdminPage> {
                 child: DropdownButtonFormField<String>(
                   initialValue: statusFilter,
                   decoration: const InputDecoration(labelText: 'Status'),
-                  items: const [
-                    'All',
-                    'Pending',
-                    'Under Review',
-                    'Assigned',
-                    'In Progress',
-                    'Resolved',
-                    'Rejected'
-                  ].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+                  items:
+                      const [
+                            'All',
+                            'Pending',
+                            'Under Review',
+                            'Assigned',
+                            'In Progress',
+                            'Resolved',
+                            'Rejected',
+                          ]
+                          .map(
+                            (e) => DropdownMenuItem(value: e, child: Text(e)),
+                          )
+                          .toList(),
                   onChanged: (v) => setState(() => statusFilter = v ?? 'All'),
                 ),
-              )
+              ),
             ],
           ),
         ),
         Expanded(
           child: filtered.isEmpty
               ? const EmptyStateCard(
-            icon: Icons.inbox_outlined,
-            title: 'No Reports',
-            subtitle: 'No reports available for the selected filters.',
-          )
+                  icon: Icons.inbox_outlined,
+                  title: 'No Reports',
+                  subtitle: 'No reports available for the selected filters.',
+                )
               : ListView.builder(
-            padding: const EdgeInsets.all(12),
-            itemCount: filtered.length,
-            itemBuilder: (_, i) {
-              final r = filtered[i];
-              return Card(
-                child: ListTile(
-                  title: Text('${r.id} • ${r.title}'),
-                  subtitle: Text('${r.category} • ${r.priority}\n${r.locationDescription}'),
-                  isThreeLine: true,
-                  trailing: StatusChip(status: r.status),
-                  onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                    builder: (_) => ReportDetailsScreen(
-                      report: r,
-                      appState: widget.appState,
-                      adminMode: true,
-                    ),
-                  )),
+                  padding: const EdgeInsets.all(12),
+                  itemCount: filtered.length,
+                  itemBuilder: (_, i) {
+                    final r = filtered[i];
+                    return Card(
+                      child: ListTile(
+                        title: Text('${r.id} â€¢ ${r.title}'),
+                        subtitle: Text(
+                          '${r.category} â€¢ ${r.priority}\n${r.locationDescription}',
+                        ),
+                        isThreeLine: true,
+                        trailing: StatusChip(status: r.status),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => ReportDetailsScreen(
+                              report: r,
+                              appState: widget.appState,
+                              adminMode: true,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
                 ),
-              );
-            },
-          ),
-        )
+        ),
       ],
     );
   }
 
   Widget _metricChip(String label, String value) {
-    return Chip(
-      label: Text('$label: $value'),
-      side: BorderSide.none,
-    );
+    return Chip(label: Text('$label: $value'), side: BorderSide.none);
   }
 }
 
@@ -3016,24 +3073,50 @@ class ReportDetailsScreen extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(item.title,
-                            style:
-                            const TextStyle(fontWeight: FontWeight.w700, fontSize: 20)),
+                        Text(
+                          item.title,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 20,
+                          ),
+                        ),
                         const SizedBox(height: 8),
-                        Wrap(spacing: 8, runSpacing: 8, children: [
-                          StatusChip(status: item.status),
-                          Chip(label: Text(item.priority)),
-                          Chip(label: Text(item.reportType)),
-                        ]),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            StatusChip(status: item.status),
+                            Chip(label: Text(item.priority)),
+                            Chip(label: Text(item.reportType)),
+                          ],
+                        ),
                         const SizedBox(height: 8),
                         Text(item.description),
                         const Divider(height: 24),
-                        _row('Category', '${item.category} → ${item.subcategory}'),
-                        _row('Location', item.locationDescription.isEmpty ? '-' : item.locationDescription),
-                        _row('Coordinates',
-                            '${item.latitude?.toStringAsFixed(5) ?? '-'}, ${item.longitude?.toStringAsFixed(5) ?? '-'}'),
-                        _row('Manual location', item.manualLocation.toReadableString().isEmpty ? '-' : item.manualLocation.toReadableString()),
-                        _row('Contact', item.contact.isEmpty ? '-' : item.contact),
+                        _row(
+                          'Category',
+                          '${item.category} â†’ ${item.subcategory}',
+                        ),
+                        _row(
+                          'Location',
+                          item.locationDescription.isEmpty
+                              ? '-'
+                              : item.locationDescription,
+                        ),
+                        _row(
+                          'Coordinates',
+                          '${item.latitude?.toStringAsFixed(5) ?? '-'}, ${item.longitude?.toStringAsFixed(5) ?? '-'}',
+                        ),
+                        _row(
+                          'Manual location',
+                          item.manualLocation.toReadableString().isEmpty
+                              ? '-'
+                              : item.manualLocation.toReadableString(),
+                        ),
+                        _row(
+                          'Contact',
+                          item.contact.isEmpty ? '-' : item.contact,
+                        ),
                         _row('Submitted', formatDateTime(item.createdAt)),
                         _row('Updated', formatDateTime(item.updatedAt)),
                       ],
@@ -3048,11 +3131,17 @@ class ReportDetailsScreen extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text('Additional Information',
-                              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
+                          const Text(
+                            'Additional Information',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 17,
+                            ),
+                          ),
                           const SizedBox(height: 8),
-                          ...item.dynamicFields.entries
-                              .map((e) => _row(e.key, e.value.isEmpty ? '-' : e.value))
+                          ...item.dynamicFields.entries.map(
+                            (e) => _row(e.key, e.value.isEmpty ? '-' : e.value),
+                          ),
                         ],
                       ),
                     ),
@@ -3064,15 +3153,24 @@ class ReportDetailsScreen extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('Report Timeline',
-                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
+                        const Text(
+                          'Report Timeline',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 17,
+                          ),
+                        ),
                         const SizedBox(height: 8),
-                        ...item.timeline.map((t) => ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.circle, size: 12),
-                          title: Text('${statusLabelFromName(t.status)} • ${formatDateTime(t.timestamp)}'),
-                          subtitle: Text(t.description),
-                        )),
+                        ...item.timeline.map(
+                          (t) => ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.circle, size: 12),
+                            title: Text(
+                              '${statusLabelFromName(t.status)} â€¢ ${formatDateTime(t.timestamp)}',
+                            ),
+                            subtitle: Text(t.description),
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -3080,7 +3178,7 @@ class ReportDetailsScreen extends StatelessWidget {
                 if (adminMode) ...[
                   const SizedBox(height: 10),
                   AdminStatusUpdateCard(report: item, appState: appState),
-                ]
+                ],
               ],
             ),
           ),
@@ -3094,7 +3192,10 @@ class ReportDetailsScreen extends StatelessWidget {
     child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(width: 130, child: Text(k, style: const TextStyle(fontWeight: FontWeight.w600))),
+        SizedBox(
+          width: 130,
+          child: Text(k, style: const TextStyle(fontWeight: FontWeight.w600)),
+        ),
         Expanded(child: Text(v)),
       ],
     ),
@@ -3102,7 +3203,11 @@ class ReportDetailsScreen extends StatelessWidget {
 }
 
 class AdminStatusUpdateCard extends StatefulWidget {
-  const AdminStatusUpdateCard({super.key, required this.report, required this.appState});
+  const AdminStatusUpdateCard({
+    super.key,
+    required this.report,
+    required this.appState,
+  });
   final IncidentReport report;
   final AppState appState;
 
@@ -3117,8 +3222,10 @@ class _AdminStatusUpdateCardState extends State<AdminStatusUpdateCard> {
   @override
   void initState() {
     super.initState();
-    status = ReportStatus.values
-        .firstWhere((s) => s.name == widget.report.status, orElse: () => ReportStatus.pending);
+    status = ReportStatus.values.firstWhere(
+      (s) => s.name == widget.report.status,
+      orElse: () => ReportStatus.pending,
+    );
   }
 
   @override
@@ -3135,8 +3242,10 @@ class _AdminStatusUpdateCardState extends State<AdminStatusUpdateCard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Admin Report Management',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
+            const Text(
+              'Admin Report Management',
+              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
+            ),
             const SizedBox(height: 8),
             DropdownButtonFormField<ReportStatus>(
               initialValue: status,
@@ -3153,7 +3262,9 @@ class _AdminStatusUpdateCardState extends State<AdminStatusUpdateCard> {
               controller: note,
               minLines: 2,
               maxLines: 4,
-              decoration: const InputDecoration(labelText: 'Resolution / update note'),
+              decoration: const InputDecoration(
+                labelText: 'Resolution / update note',
+              ),
             ),
             const SizedBox(height: 10),
             FilledButton(
@@ -3165,14 +3276,16 @@ class _AdminStatusUpdateCardState extends State<AdminStatusUpdateCard> {
                 );
                 if (!context.mounted) return;
                 if (err != null) {
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
-                } else {
                   ScaffoldMessenger.of(context)
-                      .showSnackBar(const SnackBar(content: Text('Report status updated.')));
+                      .showSnackBar(SnackBar(content: Text(err)));
+                } else {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Report status updated.')),
+                  );
                 }
               },
               child: const Text('Apply Status Update'),
-            )
+            ),
           ],
         ),
       ),
@@ -3241,16 +3354,16 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
   List<CategoryGroup> get _filteredCategories {
     final q = searchCategoryCtrl.text.trim().toLowerCase();
     var list = categoryGroups.where((c) {
-       if (q.isEmpty) {
-         return true;
-       }
+      if (q.isEmpty) {
+        return true;
+      }
       return c.name.toLowerCase().contains(q) ||
           c.subcategories.any((s) => s.toLowerCase().contains(q));
     }).toList();
     list.sort((a, b) {
-       if (a.emergency == b.emergency) {
-         return a.name.compareTo(b.name);
-       }
+      if (a.emergency == b.emergency) {
+        return a.name.compareTo(b.name);
+      }
       return a.emergency ? -1 : 1;
     });
     return list;
@@ -3273,8 +3386,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
         setState(() {
-          locationError =
-          "We couldn't determine your current location. Please enable location services or enter your location manually.";
+          locationError = "We couldn't determine your current location. Please enable location services or enter your location manually.";
           locating = false;
         });
         return;
@@ -3288,8 +3400,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       if (permission == LocationPermission.denied ||
           permission == LocationPermission.deniedForever) {
         setState(() {
-          locationError =
-          "We couldn't determine your current location. Please enable location services or enter your location manually.";
+          locationError = "We couldn't determine your current location. Please enable location services or enter your location manually.";
           locating = false;
         });
         return;
@@ -3304,8 +3415,10 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       draft.longitude = pos.longitude;
 
       try {
-        final places =
-            await Geocoding().placemarkFromCoordinates(pos.latitude, pos.longitude);
+        final places = await Geocoding().placemarkFromCoordinates(
+          pos.latitude,
+          pos.longitude,
+        );
         if (places.isNotEmpty) {
           final p = places.first;
           final desc = [
@@ -3313,14 +3426,13 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
             p.locality,
             p.subAdministrativeArea,
             p.administrativeArea,
-            p.country
+            p.country,
           ].whereType<String>().where((e) => e.trim().isNotEmpty).join(', ');
           locationDescriptionCtrl.text = desc;
         }
       } catch (_) {}
     } catch (_) {
-      locationError =
-      "We couldn't determine your current location. Please enable location services or enter your location manually.";
+      locationError = "We couldn't determine your current location. Please enable location services or enter your location manually.";
     }
 
     setState(() {
@@ -3393,10 +3505,15 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
         draft.dynamicFields[e.key] = e.value.text.trim();
       }
 
-      if (draft.locationDescription.isEmpty && draft.manualLocation.toReadableString().isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Provide location details or manual location information.'),
-        ));
+      if (draft.locationDescription.isEmpty &&
+          draft.manualLocation.toReadableString().isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Provide location details or manual location information.',
+            ),
+          ),
+        );
         return false;
       }
       return true;
@@ -3465,11 +3582,17 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                     children: [
                       DropdownButtonFormField<String>(
                         initialValue: draft.reportType,
-                        decoration: const InputDecoration(labelText: 'Report type'),
+                        decoration: const InputDecoration(
+                          labelText: 'Report type',
+                        ),
                         items: reportTypes
-                            .map((e) => DropdownMenuItem(value: e, child: Text(e)))
+                            .map(
+                              (e) => DropdownMenuItem(value: e, child: Text(e)),
+                            )
                             .toList(),
-                        onChanged: (v) => setState(() => draft.reportType = v ?? reportTypes.first),
+                        onChanged: (v) => setState(
+                          () => draft.reportType = v ?? reportTypes.first,
+                        ),
                       ),
                       const SizedBox(height: 10),
                       TextField(
@@ -3481,7 +3604,9 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                         ),
                       ),
                       const SizedBox(height: 10),
-                      const Text('Emergency categories are prioritized at the top.'),
+                      const Text(
+                        'Emergency categories are prioritized at the top.',
+                      ),
                       const SizedBox(height: 10),
                       GridView.builder(
                         shrinkWrap: true,
@@ -3517,10 +3642,12 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                               child: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  Icon(c.icon,
-                                      color: c.emergency
-                                          ? const Color(0xFFE15712)
-                                          : Theme.of(context).colorScheme.primary),
+                                  Icon(
+                                    c.icon,
+                                    color: c.emergency
+                                        ? const Color(0xFFE15712)
+                                        : Theme.of(context).colorScheme.primary,
+                                  ),
                                   const SizedBox(height: 6),
                                   Text(
                                     c.name,
@@ -3537,12 +3664,19 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                       const SizedBox(height: 10),
                       if (draft.category.isNotEmpty)
                         DropdownButtonFormField<String>(
-                          initialValue: draft.subcategory.isEmpty ? null : draft.subcategory,
-                          decoration: const InputDecoration(labelText: 'Subcategory'),
+                          initialValue: draft.subcategory.isEmpty
+                              ? null
+                              : draft.subcategory,
+                          decoration: const InputDecoration(
+                            labelText: 'Subcategory',
+                          ),
                           items: categoryGroups
                               .firstWhere((c) => c.name == draft.category)
                               .subcategories
-                              .map((s) => DropdownMenuItem(value: s, child: Text(s)))
+                              .map(
+                                (s) =>
+                                    DropdownMenuItem(value: s, child: Text(s)),
+                              )
                               .toList(),
                           onChanged: (v) => setState(() {
                             draft.subcategory = v ?? '';
@@ -3552,11 +3686,16 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                       const SizedBox(height: 10),
                       DropdownButtonFormField<String>(
                         initialValue: draft.priority,
-                        decoration: const InputDecoration(labelText: 'Priority'),
+                        decoration: const InputDecoration(
+                          labelText: 'Priority',
+                        ),
                         items: const ['Low', 'Medium', 'High', 'Critical']
-                            .map((e) => DropdownMenuItem(value: e, child: Text(e)))
+                            .map(
+                              (e) => DropdownMenuItem(value: e, child: Text(e)),
+                            )
                             .toList(),
-                        onChanged: (v) => setState(() => draft.priority = v ?? 'High'),
+                        onChanged: (v) =>
+                            setState(() => draft.priority = v ?? 'High'),
                       ),
                     ],
                   ),
@@ -3581,7 +3720,9 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                         controller: descCtrl,
                         minLines: 3,
                         maxLines: 5,
-                        decoration: const InputDecoration(labelText: 'Description'),
+                        decoration: const InputDecoration(
+                          labelText: 'Description',
+                        ),
                         validator: (v) => (v == null || v.trim().length < 10)
                             ? 'Provide detailed description.'
                             : null,
@@ -3589,7 +3730,9 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                       const SizedBox(height: 10),
                       TextFormField(
                         controller: contactCtrl,
-                        decoration: const InputDecoration(labelText: 'Contact information'),
+                        decoration: const InputDecoration(
+                          labelText: 'Contact information',
+                        ),
                         validator: (v) => (v == null || v.trim().isEmpty)
                             ? 'Contact information is required.'
                             : null,
@@ -3600,7 +3743,9 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                           FilledButton.icon(
                             onPressed: locating ? null : _detectLocation,
                             icon: const Icon(Icons.my_location),
-                            label: Text(locating ? 'Locating...' : 'Use Current Location'),
+                            label: Text(
+                              locating ? 'Locating...' : 'Use Current Location',
+                            ),
                           ),
                           const SizedBox(width: 8),
                           if (draft.latitude != null && draft.longitude != null)
@@ -3615,7 +3760,10 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                       if (locationError != null)
                         Padding(
                           padding: const EdgeInsets.only(top: 8),
-                          child: Text(locationError!, style: const TextStyle(color: Colors.red)),
+                          child: Text(
+                            locationError!,
+                            style: const TextStyle(color: Colors.red),
+                          ),
                         ),
                       const SizedBox(height: 10),
                       TextFormField(
@@ -3644,7 +3792,9 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                         controller: directionsCtrl,
                         minLines: 2,
                         maxLines: 3,
-                        decoration: const InputDecoration(labelText: 'Additional directions'),
+                        decoration: const InputDecoration(
+                          labelText: 'Additional directions',
+                        ),
                       ),
                       const SizedBox(height: 12),
                       const Text('Attach Media (optional)'),
@@ -3668,16 +3818,20 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                       if (draft.attachmentPaths.isNotEmpty)
                         Column(
                           children: draft.attachmentPaths
-                              .map((p) => Card(
-                            child: ListTile(
-                              title: Text(p.split('/').last),
-                              subtitle: Text(p),
-                              trailing: IconButton(
-                                onPressed: () => setState(() => draft.attachmentPaths.remove(p)),
-                                icon: const Icon(Icons.delete_outline),
-                              ),
-                            ),
-                          ))
+                              .map(
+                                (p) => Card(
+                                  child: ListTile(
+                                    title: Text(p.split('/').last),
+                                    subtitle: Text(p),
+                                    trailing: IconButton(
+                                      onPressed: () => setState(
+                                        () => draft.attachmentPaths.remove(p),
+                                      ),
+                                      icon: const Icon(Icons.delete_outline),
+                                    ),
+                                  ),
+                                ),
+                              )
                               .toList(),
                         ),
                       const SizedBox(height: 10),
@@ -3690,7 +3844,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                 title: const Text('Review & Submit'),
                 isActive: step >= 2,
                 content: _reviewWidget(),
-              )
+              ),
             ],
           ),
         ),
@@ -3709,9 +3863,9 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
   }
 
   Widget _dynamicFieldsSection() {
-     if (draft.subcategory.isEmpty) {
-       return const SizedBox.shrink();
-     }
+    if (draft.subcategory.isEmpty) {
+      return const SizedBox.shrink();
+    }
     final keys = _dynamicFieldKeysForSubcategory(draft.subcategory);
     for (final k in keys) {
       dynamicControllers.putIfAbsent(k, () => TextEditingController());
@@ -3722,13 +3876,15 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       children: [
         const Text('Incident-specific details'),
         const SizedBox(height: 8),
-        ...keys.map((k) => Padding(
-          padding: const EdgeInsets.only(bottom: 8),
-          child: TextField(
-            controller: dynamicControllers[k],
-            decoration: InputDecoration(labelText: k),
+        ...keys.map(
+          (k) => Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: TextField(
+              controller: dynamicControllers[k],
+              decoration: InputDecoration(labelText: k),
+            ),
           ),
-        )),
+        ),
       ],
     );
   }
@@ -3746,22 +3902,36 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _reviewRow('Report type', draft.reportType),
-            _reviewRow('Category', '${draft.category} → ${draft.subcategory}'),
+            _reviewRow(
+              'Category',
+              '${draft.category} â†’ ${draft.subcategory}',
+            ),
             _reviewRow('Priority', draft.priority),
             _reviewRow('Title', draft.title),
             _reviewRow('Description', draft.description),
             _reviewRow('Location', draft.locationDescription),
             _reviewRow(
-                'Coordinates',
-                '${draft.latitude?.toStringAsFixed(5) ?? '-'}, '
-                    '${draft.longitude?.toStringAsFixed(5) ?? '-'}'),
-            _reviewRow('Manual location', draft.manualLocation.toReadableString()),
+              'Coordinates',
+              '${draft.latitude?.toStringAsFixed(5) ?? '-'}, '
+                  '${draft.longitude?.toStringAsFixed(5) ?? '-'}',
+            ),
+            _reviewRow(
+              'Manual location',
+              draft.manualLocation.toReadableString(),
+            ),
             _reviewRow('Contact', draft.contact),
-            _reviewRow('Attachments', '${draft.attachmentPaths.length} file(s)'),
+            _reviewRow(
+              'Attachments',
+              '${draft.attachmentPaths.length} file(s)',
+            ),
             const Divider(),
-            const Text('Confirm submission', style: TextStyle(fontWeight: FontWeight.w700)),
             const Text(
-                'After you submit, your report is stored locally and appears in tracking and notifications.'),
+              'Confirm submission',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+            const Text(
+              'After you submit, your report is stored locally and appears in tracking and notifications.',
+            ),
           ],
         ),
       ),
@@ -3774,7 +3944,13 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(width: 110, child: Text(label, style: const TextStyle(fontWeight: FontWeight.w600))),
+          SizedBox(
+            width: 110,
+            child: Text(
+              label,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
           Expanded(child: Text(value.isEmpty ? '-' : value)),
         ],
       ),
@@ -3795,13 +3971,21 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
             Text('Emergency type: ${draft.subcategory}'),
             Text('Description: ${draft.description}'),
             Text('Priority: ${draft.priority}'),
-            Text('Location: ${draft.locationDescription.isEmpty ? draft.manualLocation.toReadableString() : draft.locationDescription}'),
+            Text(
+              'Location: ${draft.locationDescription.isEmpty ? draft.manualLocation.toReadableString() : draft.locationDescription}',
+            ),
             Text('Contact: ${draft.contact}'),
           ],
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Edit')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Submit')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Edit'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Submit'),
+          ),
         ],
       ),
     );
@@ -3813,21 +3997,27 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
     if (!context.mounted) return;
 
     if (reportId == null) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Failed to submit report.')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Failed to submit report.')));
       return;
     }
 
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(
-        builder: (_) => ReportSuccessScreen(reportId: reportId, appState: widget.appState),
+        builder: (_) =>
+            ReportSuccessScreen(reportId: reportId, appState: widget.appState),
       ),
     );
   }
 }
 
 class ReportSuccessScreen extends StatelessWidget {
-  const ReportSuccessScreen({super.key, required this.reportId, required this.appState});
+  const ReportSuccessScreen({
+    super.key,
+    required this.reportId,
+    required this.appState,
+  });
   final String reportId;
   final AppState appState;
 
@@ -3846,14 +4036,28 @@ class ReportSuccessScreen extends StatelessWidget {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(Icons.check_circle, color: Colors.green, size: 70),
+                      const Icon(
+                        Icons.check_circle,
+                        color: Colors.green,
+                        size: 70,
+                      ),
                       const SizedBox(height: 12),
-                      const Text('Report Submitted Successfully',
-                          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 24),
-                          textAlign: TextAlign.center),
+                      const Text(
+                        'Report Submitted Successfully',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 24,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
                       const SizedBox(height: 8),
-                      Text(reportId,
-                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 20)),
+                      Text(
+                        reportId,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 20,
+                        ),
+                      ),
                       const SizedBox(height: 14),
                       Wrap(
                         spacing: 8,
@@ -3862,28 +4066,40 @@ class ReportSuccessScreen extends StatelessWidget {
                         children: [
                           FilledButton(
                             onPressed: () {
-                              final report = appState.myReports.firstWhereOrNull((r) => r.id == reportId);
+                              final report = appState.myReports
+                                  .firstWhereOrNull((r) => r.id == reportId);
                               if (report != null) {
-                                Navigator.of(context).push(MaterialPageRoute(
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
                                     builder: (_) => ReportDetailsScreen(
                                       report: report,
                                       appState: appState,
-                                      adminMode: appState.currentUser?.isAdmin ?? false,
-                                    )));
+                                      adminMode:
+                                          appState.currentUser?.isAdmin ??
+                                          false,
+                                    ),
+                                  ),
+                                );
                               }
                             },
                             child: const Text('View Report'),
                           ),
                           OutlinedButton(
                             onPressed: () {
-                              final report = appState.myReports.firstWhereOrNull((r) => r.id == reportId);
+                              final report = appState.myReports
+                                  .firstWhereOrNull((r) => r.id == reportId);
                               if (report != null) {
-                                Navigator.of(context).push(MaterialPageRoute(
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
                                     builder: (_) => ReportDetailsScreen(
                                       report: report,
                                       appState: appState,
-                                      adminMode: appState.currentUser?.isAdmin ?? false,
-                                    )));
+                                      adminMode:
+                                          appState.currentUser?.isAdmin ??
+                                          false,
+                                    ),
+                                  ),
+                                );
                               }
                             },
                             child: const Text('Track Report'),
@@ -3893,7 +4109,7 @@ class ReportSuccessScreen extends StatelessWidget {
                             child: const Text('Return Home'),
                           ),
                         ],
-                      )
+                      ),
                     ],
                   ),
                 ),
@@ -3931,15 +4147,25 @@ class EmptyStateCard extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 56, color: Theme.of(context).colorScheme.primary),
+              Icon(
+                icon,
+                size: 56,
+                color: Theme.of(context).colorScheme.primary,
+              ),
               const SizedBox(height: 12),
-              Text(title, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 20)),
+              Text(
+                title,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 20,
+                ),
+              ),
               const SizedBox(height: 6),
               Text(subtitle, textAlign: TextAlign.center),
               if (actionLabel != null && onAction != null) ...[
                 const SizedBox(height: 12),
                 FilledButton(onPressed: onAction, child: Text(actionLabel!)),
-              ]
+              ],
             ],
           ),
         ),
@@ -3988,30 +4214,45 @@ String formatDateTime(DateTime d) {
   return '${formatDate(d)} $h:$m';
 }
 
-Future<void> showInfoDialog(BuildContext context, String title, String message) async {
+Future<void> showInfoDialog(
+  BuildContext context,
+  String title,
+  String message,
+) async {
   await showDialog(
     context: context,
     builder: (_) => AlertDialog(
       title: Text(title),
       content: Text(message),
-      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))],
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close'),
+        ),
+      ],
     ),
   );
 }
 
 Future<bool> showConfirm(
-    BuildContext context, {
-      required String title,
-      required String message,
-    }) async {
+  BuildContext context, {
+  required String title,
+  required String message,
+}) async {
   final v = await showDialog<bool>(
     context: context,
     builder: (_) => AlertDialog(
       title: Text(title),
       content: Text(message),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-        FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Confirm')),
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('Confirm'),
+        ),
       ],
     ),
   );
@@ -4026,16 +4267,3 @@ extension FirstWhereOrNullExt<T> on Iterable<T> {
     return null;
   }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-

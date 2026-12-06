@@ -1,5 +1,8 @@
-﻿import 'dart:async';
+import 'package:flutter/foundation.dart';
+
+import 'dart:async';
 import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 
 class AppPublicSettings {
@@ -20,14 +23,13 @@ class AppPublicSettings {
   final String emergencyNumber;
 
   static AppPublicSettings defaults() => AppPublicSettings(
-        appName: 'ReportLink',
-        supportEmail: '',
-        supportPhone: '',
-        maintenanceMode: false,
-        maintenanceMessage:
-            'The application is under maintenance. We apologize for the inconvenience.',
-        emergencyNumber: '999',
-      );
+    appName: 'ReportLink',
+    supportEmail: '',
+    supportPhone: '',
+    maintenanceMode: false,
+    maintenanceMessage: 'The application is under maintenance.',
+    emergencyNumber: '999',
+  );
 
   factory AppPublicSettings.fromJson(Map<String, dynamic> j) =>
       AppPublicSettings(
@@ -44,27 +46,25 @@ class SettingsService {
   SettingsService._();
   static final SettingsService instance = SettingsService._();
 
-  static const List<String> _baseUrls = [
-    'http://localhost:8000/admin-dashboard/api/public-settings/',
-    'http:///admin-dashboard/api/public-settings/',
-  ];
+  static const String baseUrl = 'https://report2026.onrender.com';
 
   AppPublicSettings _cache = AppPublicSettings.defaults();
   AppPublicSettings get cache => _cache;
 
   Future<AppPublicSettings> fetch() async {
-    for (final url in _baseUrls) {
-      try {
-        final resp = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 4));
-        if (resp.statusCode == 200) {
-          final map = jsonDecode(resp.body) as Map<String, dynamic>;
-          _cache = AppPublicSettings.fromJson(map);
-          return _cache;
-        }
-      } catch (_) {
-        // try next url
+    try {
+      final response = await http
+          .get(Uri.parse('$baseUrl/admin-dashboard/api/public-settings/'))
+          .timeout(const Duration(seconds: 15));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        _cache = AppPublicSettings.fromJson(data);
       }
+    } catch (e) {
+      debugPrint('Settings API error: $e');
     }
+
     return _cache;
   }
 }

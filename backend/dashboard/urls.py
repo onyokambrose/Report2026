@@ -45,10 +45,17 @@ urlpatterns = [
     path("api/profile-image/<str:user_id>/", views.api_get_profile_image, name="api_profile_image"),
     path("api/public-settings/", views.api_public_settings, name="api_public_settings"),
     path("api/login/", views.api_login, name="api_login"),
+    path("api/register/", views.api_register, name="api_register"),
+path("api/reports/", views.api_reports, name="api_reports"),
+path("api/reports/<str:report_id>/status/", views.api_report_status, name="api_report_status"),
     path("api/notifications/<str:notification_id>/comments/", views.api_notification_comments, name="api_notification_comments"),
     path("api/notifications/<str:notification_id>/comments/post/", views.api_notification_comment_post, name="api_notification_comment_post"),
+    path("api/messages/<str:user_id>/", views.api_messages, name="api_messages"),
     path("webpush/subscribe/", views.webpush_subscribe, name="webpush_subscribe"),
 ]
+
+
+
 
 
 

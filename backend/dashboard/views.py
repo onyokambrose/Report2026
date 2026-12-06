@@ -965,3 +965,568 @@ def api_login(request):
         })
     except Exception as e:
         return JsonResponse({"ok": False, "error": str(e)}, status=500)
+
+# ============================================================
+# REPORTLINK SECURE FLUTTER API AUTHENTICATION
+# ============================================================
+
+import hashlib
+import hmac
+from django.core import signing
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
+from django.http import JsonResponse
+from django.db.models import Q
+
+
+def _api_user_from_request(request):
+    """Return the authenticated ReportLink user from a bearer token."""
+    header = request.headers.get("Authorization", "")
+
+    if not header.startswith("Bearer "):
+        return None
+
+    token = header[7:].strip()
+
+    if not token:
+        return None
+
+    try:
+        payload = signing.loads(
+            token,
+            salt="reportlink.api.authentication",
+            max_age=60 * 60 * 24 * 30,
+        )
+        return User.objects.filter(id=payload.get("user_id")).first()
+    except (signing.BadSignature, signing.SignatureExpired, TypeError):
+        return None
+
+
+@csrf_exempt
+@require_POST
+def api_login(request):
+    """Authenticate a ReportLink user and issue a signed API token."""
+    try:
+        data = json.loads(request.body or "{}")
+
+        email_or_phone = str(data.get("email", "")).strip().lower()
+        password = str(data.get("password", ""))
+
+        if not email_or_phone or not password:
+            return JsonResponse({
+                "ok": False,
+                "error": "Email or phone and password are required."
+            }, status=400)
+
+        user = User.objects.filter(
+            Q(email__iexact=email_or_phone) |
+            Q(phone=email_or_phone)
+        ).first()
+
+        if not user:
+            return JsonResponse({
+                "ok": False,
+                "error": "Invalid login credentials."
+            }, status=401)
+
+        test_hash = hashlib.sha256(
+            f"{user.password_salt}:{password}".encode()
+        ).hexdigest()
+
+        if not hmac.compare_digest(test_hash, user.password_hash):
+            return JsonResponse({
+                "ok": False,
+                "error": "Invalid login credentials."
+            }, status=401)
+
+        token = signing.dumps(
+            {"user_id": user.id},
+            salt="reportlink.api.authentication",
+        )
+
+        return JsonResponse({
+            "ok": True,
+            "token": token,
+            "user": {
+                "id": user.id,
+                "full_name": user.full_name,
+                "email": user.email,
+                "phone": user.phone,
+                "is_admin": user.is_admin,
+            }
+        })
+
+    except json.JSONDecodeError:
+        return JsonResponse({
+            "ok": False,
+            "error": "Invalid request data."
+        }, status=400)
+
+    except Exception:
+        return JsonResponse({
+            "ok": False,
+            "error": "Unable to process login."
+        }, status=500)
+
+
+# ============================================================
+# REPORTLINK FLUTTER API - REGISTRATION AND REPORTS
+# ============================================================
+
+import json as api_json
+import hashlib as api_hashlib
+import secrets as api_secrets
+
+from django.db import transaction
+from django.utils.dateparse import parse_datetime
+
+
+def _api_user_data(user):
+    return {
+        "id": user.id,
+        "full_name": user.full_name,
+        "phone": user.phone,
+        "email": user.email,
+        "location": user.location,
+        "profile_info": user.profile_info,
+        "created_at": user.created_at.isoformat(),
+        "is_admin": user.is_admin,
+        "profile_image_path": user.profile_image_path,
+    }
+
+
+@csrf_exempt
+@require_POST
+def api_register(request):
+    try:
+        data = api_json.loads(request.body or "{}")
+
+        full_name = str(data.get("fullName", "")).strip()
+        phone = str(data.get("phone", "")).strip()
+        email = str(data.get("email", "")).strip().lower()
+        password = str(data.get("password", ""))
+        location = str(data.get("location", "")).strip()
+        profile_info = str(data.get("profileInfo", "")).strip()
+
+        if not all([full_name, phone, email, password]):
+            return JsonResponse({
+                "ok": False,
+                "error": "Name, phone, email and password are required."
+            }, status=400)
+
+        if len(password) < 8:
+            return JsonResponse({
+                "ok": False,
+                "error": "Password must contain at least 8 characters."
+            }, status=400)
+
+        if User.objects.filter(email__iexact=email).exists():
+            return JsonResponse({
+                "ok": False,
+                "error": "An account with that email already exists."
+            }, status=409)
+
+        if User.objects.filter(phone=phone).exists():
+            return JsonResponse({
+                "ok": False,
+                "error": "An account with that phone already exists."
+            }, status=409)
+
+        salt = api_secrets.token_hex(24)
+        password_hash = api_hashlib.sha256(
+            f"{salt}:{password}".encode()
+        ).hexdigest()
+
+        user = User.objects.create(
+            id=f"u_{api_secrets.token_hex(12)}",
+            full_name=full_name,
+            phone=phone,
+            email=email,
+            password_salt=salt,
+            password_hash=password_hash,
+            location=location,
+            profile_info=profile_info,
+            created_at=timezone.now(),
+            is_admin=False,
+        )
+
+        token = signing.dumps(
+            {"user_id": user.id},
+            salt="reportlink.api.authentication",
+        )
+
+        return JsonResponse({
+            "ok": True,
+            "token": token,
+            "user": _api_user_data(user),
+        }, status=201)
+
+    except api_json.JSONDecodeError:
+        return JsonResponse({
+            "ok": False,
+            "error": "Invalid request data."
+        }, status=400)
+
+    except Exception:
+        return JsonResponse({
+            "ok": False,
+            "error": "Unable to register account."
+        }, status=500)
+
+
+def _api_report_data(report):
+    updates = ReportUpdate.objects.filter(
+        report_id=report.id
+    ).order_by("timestamp")
+
+    return {
+        "id": report.id,
+        "userId": report.user_id,
+        "reportType": report.report_type,
+        "category": report.category,
+        "subcategory": report.subcategory,
+        "title": report.title,
+        "description": report.description,
+        "priority": report.priority,
+        "contact": report.contact,
+        "latitude": report.latitude,
+        "longitude": report.longitude,
+        "locationDescription": report.location_description,
+        "manualLocation": {
+            "area": report.manual_area,
+            "town": report.manual_town,
+            "parish": report.manual_parish,
+            "district": report.manual_district,
+            "landmark": report.manual_landmark,
+            "directions": report.manual_directions,
+        },
+        "attachmentPaths": report.attachment_paths or [],
+        "status": report.status,
+        "dynamicFields": report.dynamic_fields or {},
+        "timeline": [
+            {
+                "status": update.status,
+                "description": update.description,
+                "timestamp": update.timestamp.isoformat(),
+            }
+            for update in updates
+        ],
+        "createdAt": report.created_at.isoformat(),
+        "updatedAt": report.updated_at.isoformat(),
+    }
+
+
+@csrf_exempt
+def api_reports(request):
+    user = _api_user_from_request(request)
+
+    if user is None:
+        return JsonResponse({
+            "ok": False,
+            "error": "Authentication required."
+        }, status=401)
+
+    if request.method == "GET":
+        reports = Report.objects.all()
+
+        if not user.is_admin:
+            reports = reports.filter(user_id=user.id)
+
+        return JsonResponse({
+            "ok": True,
+            "reports": [
+                _api_report_data(report)
+                for report in reports.order_by("-created_at")
+            ],
+        })
+
+    if request.method != "POST":
+        return JsonResponse({
+            "ok": False,
+            "error": "Method not allowed."
+        }, status=405)
+
+    try:
+        data = api_json.loads(request.body or "{}")
+        manual = data.get("manualLocation") or {}
+
+        report_id = str(data.get("id", "")).strip()
+        title = str(data.get("title", "")).strip()
+        description = str(data.get("description", "")).strip()
+
+        if not report_id or not title or not description:
+            return JsonResponse({
+                "ok": False,
+                "error": "Report ID, title and description are required."
+            }, status=400)
+
+        if Report.objects.filter(id=report_id).exists():
+            return JsonResponse({
+                "ok": False,
+                "error": "This report ID already exists."
+            }, status=409)
+
+        now = timezone.now()
+
+        with transaction.atomic():
+            report = Report.objects.create(
+                id=report_id,
+                user_id=user.id,
+                report_type=str(data.get("reportType", "")),
+                category=str(data.get("category", "")),
+                subcategory=str(data.get("subcategory", "")),
+                title=title,
+                description=description,
+                priority=str(data.get("priority", "normal")),
+                contact=str(data.get("contact", "")),
+                latitude=data.get("latitude"),
+                longitude=data.get("longitude"),
+                location_description=str(
+                    data.get("locationDescription", "")
+                ),
+                manual_area=str(manual.get("area", "")),
+                manual_town=str(manual.get("town", "")),
+                manual_parish=str(manual.get("parish", "")),
+                manual_district=str(manual.get("district", "")),
+                manual_landmark=str(manual.get("landmark", "")),
+                manual_directions=str(manual.get("directions", "")),
+                attachment_paths=data.get("attachmentPaths") or [],
+                status="pending",
+                dynamic_fields=data.get("dynamicFields") or {},
+                created_at=now,
+                updated_at=now,
+            )
+
+            ReportUpdate.objects.create(
+                report_id=report.id,
+                status="pending",
+                description="Submitted",
+                timestamp=now,
+            )
+
+            Notification.objects.create(
+                id=f"n_{api_secrets.token_hex(12)}",
+                user_id=user.id,
+                title="Report successfully submitted",
+                message=f"Your report {report.id} was submitted.",
+                type="report",
+                report_id=report.id,
+                read=False,
+                created_at=now,
+            )
+
+        return JsonResponse({
+            "ok": True,
+            "report": _api_report_data(report),
+        }, status=201)
+
+    except api_json.JSONDecodeError:
+        return JsonResponse({
+            "ok": False,
+            "error": "Invalid request data."
+        }, status=400)
+
+    except Exception:
+        return JsonResponse({
+            "ok": False,
+            "error": "Unable to submit report."
+        }, status=500)
+
+
+@csrf_exempt
+@require_POST
+def api_report_status(request, report_id):
+    user = _api_user_from_request(request)
+
+    if user is None:
+        return JsonResponse({
+            "ok": False,
+            "error": "Authentication required."
+        }, status=401)
+
+    if not user.is_admin:
+        return JsonResponse({
+            "ok": False,
+            "error": "Administrator permission required."
+        }, status=403)
+
+    try:
+        data = api_json.loads(request.body or "{}")
+        status = str(data.get("status", "")).strip().lower()
+        note = str(data.get("note", "")).strip()
+
+        allowed = {
+            "pending", "reviewing", "in_progress",
+            "resolved", "rejected"
+        }
+
+        if status not in allowed:
+            return JsonResponse({
+                "ok": False,
+                "error": "Invalid report status."
+            }, status=400)
+
+        report = Report.objects.filter(id=report_id).first()
+
+        if report is None:
+            return JsonResponse({
+                "ok": False,
+                "error": "Report not found."
+            }, status=404)
+
+        now = timezone.now()
+
+        with transaction.atomic():
+            report.status = status
+            report.updated_at = now
+            report.save(update_fields=["status", "updated_at"])
+
+            ReportUpdate.objects.create(
+                report_id=report.id,
+                status=status,
+                description=note or f"Status updated to {status}",
+                timestamp=now,
+            )
+
+            Notification.objects.create(
+                id=f"n_{api_secrets.token_hex(12)}",
+                user_id=report.user_id,
+                title="Report status changed",
+                message=f"Your report {report.id} is now {status}.",
+                type="status",
+                report_id=report.id,
+                read=False,
+                created_at=now,
+            )
+
+        return JsonResponse({
+            "ok": True,
+            "report": _api_report_data(report),
+        })
+
+    except api_json.JSONDecodeError:
+        return JsonResponse({
+            "ok": False,
+            "error": "Invalid request data."
+        }, status=400)
+
+    except Exception:
+        return JsonResponse({
+            "ok": False,
+            "error": "Unable to update report status."
+        }, status=500)
+
+
+# ============================================================
+# REPORTLINK FLUTTER API - MESSAGING
+# ============================================================
+
+@csrf_exempt
+def api_messages(request, user_id):
+    current_user = _api_user_from_request(request)
+
+    if current_user is None:
+        return JsonResponse({
+            "ok": False,
+            "error": "Authentication required."
+        }, status=401)
+
+    if not current_user.is_admin and current_user.id != user_id:
+        return JsonResponse({
+            "ok": False,
+            "error": "You cannot access this conversation."
+        }, status=403)
+
+    conversation_user = User.objects.filter(id=user_id).first()
+
+    if conversation_user is None:
+        return JsonResponse({
+            "ok": False,
+            "error": "Conversation user not found."
+        }, status=404)
+
+    if request.method == "GET":
+        messages = Message.objects.filter(
+            user_id=user_id
+        ).order_by("created_at")
+
+        # Mark messages from the other participant as read.
+        incoming_sender = "user" if current_user.is_admin else "admin"
+
+        Message.objects.filter(
+            user_id=user_id,
+            sender=incoming_sender,
+            read=False
+        ).update(read=True)
+
+        return JsonResponse({
+            "ok": True,
+            "messages": [
+                {
+                    "id": message.id,
+                    "user_id": message.user_id,
+                    "sender": message.sender,
+                    "body": message.body,
+                    "read": message.read,
+                    "created_at": message.created_at.isoformat(),
+                }
+                for message in messages
+            ],
+        })
+
+    if request.method == "POST":
+        try:
+            data = api_json.loads(request.body or "{}")
+            body = str(data.get("body", "")).strip()
+
+            if not body:
+                return JsonResponse({
+                    "ok": False,
+                    "error": "Message cannot be empty."
+                }, status=400)
+
+            if len(body) > 5000:
+                return JsonResponse({
+                    "ok": False,
+                    "error": "Message is too long."
+                }, status=400)
+
+            sender = "admin" if current_user.is_admin else "user"
+
+            message = Message.objects.create(
+                user_id=user_id,
+                sender=sender,
+                body=body,
+                read=False,
+                created_at=timezone.now(),
+            )
+
+            return JsonResponse({
+                "ok": True,
+                "message": {
+                    "id": message.id,
+                    "user_id": message.user_id,
+                    "sender": message.sender,
+                    "body": message.body,
+                    "read": message.read,
+                    "created_at": message.created_at.isoformat(),
+                },
+            }, status=201)
+
+        except api_json.JSONDecodeError:
+            return JsonResponse({
+                "ok": False,
+                "error": "Invalid request data."
+            }, status=400)
+
+        except Exception:
+            return JsonResponse({
+                "ok": False,
+                "error": "Unable to send message."
+            }, status=500)
+
+    return JsonResponse({
+        "ok": False,
+        "error": "Method not allowed."
+    }, status=405)
+

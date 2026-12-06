@@ -24,3 +24,5 @@ media/
 .pytest_cache/
 
 .flutter-plugins-dependencies
+.vercel
+.env*
