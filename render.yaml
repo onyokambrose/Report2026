@@ -1,0 +1,25 @@
+﻿services:
+  - type: web
+    name: reportlink-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput
+    startCommand: python manage.py migrate && gunicorn reportlink_backend.wsgi:application --bind 0.0.0.0:$PORT
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "False"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: reportlink-db
+          property: connectionString
+      - key: ALLOWED_HOSTS
+        value: reportlink-backend.onrender.com
+
+databases:
+  - name: reportlink-db
+    plan: free
+    databaseName: reportlink
+    user: reportlink
